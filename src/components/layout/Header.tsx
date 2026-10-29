@@ -19,8 +19,14 @@ import {
   Building,
   Receipt,
   ClipboardList,
-  Loader2
+  Loader2,
+  LogOut,
+  Filter,
+  Trash2,
+  AlertTriangle,
+  Info
 } from 'lucide-react';
+import type { AppNotification } from '../../types/notification';
 
 interface HeaderProps {
   onToggleSidebar: () => void;
@@ -29,10 +35,12 @@ interface HeaderProps {
 }
 
 export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNavigate }) => {
-  const { currentUser, activeRole, switchRole } = useAuth();
+  const { currentUser, activeRole, switchRole, logout, isAdmin, isDevTestMode } = useAuth();
   const { settings, notifications, unreadNotificationCount, markNotificationRead, markAllNotificationsRead } = useBusiness();
   const [showNotifDrawer, setShowNotifDrawer] = useState(false);
   const [showRoleMenu, setShowRoleMenu] = useState(false);
+  const [showUserMenu, setShowUserMenu] = useState(false);
+  const [notifCategoryFilter, setNotifCategoryFilter] = useState<'ALL' | 'ORDERS' | 'INVENTORY' | 'FINANCE' | 'AUTH'>('ALL');
 
   // Global Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -40,6 +48,8 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
   const [isSearching, setIsSearching] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const searchContainerRef = useRef<HTMLDivElement>(null);
+  const userMenuRef = useRef<HTMLDivElement>(null);
+  const notifMenuRef = useRef<HTMLDivElement>(null);
 
   const roleLabels: Record<UserRole, { label: string; icon: React.ElementType; color: string }> = {
     admin: { label: 'Administrator', icon: ShieldCheck, color: 'text-brand' },
@@ -83,11 +93,17 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
     return titles[tab] || 'Overview';
   };
 
-  // Close search dropdown on click outside
+  // Close dropdowns on click outside
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (searchContainerRef.current && !searchContainerRef.current.contains(e.target as Node)) {
         setIsSearchOpen(false);
+      }
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+        setShowUserMenu(false);
+      }
+      if (notifMenuRef.current && !notifMenuRef.current.contains(e.target as Node)) {
+        setShowNotifDrawer(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -118,6 +134,19 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
     setSearchQuery('');
     if (onNavigate) {
       onNavigate(result.targetTab, result.targetId);
+    }
+  };
+
+  const filteredNotifications = notifications.filter(n => {
+    if (notifCategoryFilter === 'ALL') return true;
+    return n.category === notifCategoryFilter;
+  });
+
+  const handleNotificationClick = (n: AppNotification) => {
+    markNotificationRead(n.id);
+    if (n.linkToTab && onNavigate) {
+      onNavigate(n.linkToTab, n.relatedEntityId);
+      setShowNotifDrawer(false);
     }
   };
 
@@ -238,125 +267,222 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
           )}
         </div>
 
-        {/* Role Switcher Pill */}
-        <div className="relative">
-          <button
-            type="button"
-            onClick={() => setShowRoleMenu(!showRoleMenu)}
-            className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-full border border-divider bg-slate-50 hover:bg-slate-100 text-ink-primary transition-colors"
-            title="Switch role for testing multi-role panels"
-          >
-            <RoleIcon className={`w-3.5 h-3.5 ${currentRoleInfo.color}`} />
-            <span className="hidden sm:inline">{currentRoleInfo.label}</span>
-            <span className="sm:hidden">{activeRole.toUpperCase()}</span>
-            <span className="text-[10px] text-ink-muted">▼</span>
-          </button>
+        {/* Developer Testing Role Switcher (Visible ONLY to Administrator in Development Mode) */}
+        {isDevTestMode && isAdmin && (
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowRoleMenu(!showRoleMenu)}
+              className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-full border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 transition-colors"
+              title="Development Testing Role Switcher (Gated to Admin)"
+            >
+              <RoleIcon className={`w-3.5 h-3.5 ${currentRoleInfo.color}`} />
+              <span className="hidden sm:inline font-bold">{currentRoleInfo.label}</span>
+              <span className="px-1 py-0.2 bg-amber-200 text-amber-900 rounded text-[9px] font-black uppercase tracking-wider">DEV</span>
+              <span className="text-[10px] text-amber-700">▼</span>
+            </button>
 
-          {showRoleMenu && (
-            <div className="absolute right-0 mt-2 w-56 rounded-md bg-white border border-divider shadow-enterprise-md py-1.5 z-50 text-xs">
-              <div className="px-3 py-1.5 border-b border-divider font-semibold text-ink-muted uppercase tracking-wider text-[10px]">
-                Switch Active Role Experience
+            {showRoleMenu && (
+              <div className="absolute right-0 mt-2 w-56 rounded-md bg-white border border-divider shadow-enterprise-md py-1.5 z-50 text-xs">
+                <div className="px-3 py-1.5 border-b border-divider font-semibold text-ink-muted uppercase tracking-wider text-[10px] flex items-center justify-between">
+                  <span>Simulate Role (Dev Only)</span>
+                  <span className="text-amber-700 font-bold text-[9px]">DEV TEST</span>
+                </div>
+                {(Object.keys(roleLabels) as UserRole[]).map(r => {
+                  const item = roleLabels[r];
+                  const ItemIcon = item.icon;
+                  const isSelected = activeRole === r;
+                  return (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => {
+                        switchRole(r);
+                        setShowRoleMenu(false);
+                      }}
+                      className={`w-full flex items-center justify-between px-3 py-2 text-left hover:bg-slate-50 ${isSelected ? 'bg-brand-50/60 font-semibold text-brand' : 'text-ink-primary'}`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <ItemIcon className={`w-4 h-4 ${item.color}`} />
+                        <span>{item.label}</span>
+                      </div>
+                      {isSelected && <span className="text-brand text-xs font-bold">✓</span>}
+                    </button>
+                  );
+                })}
               </div>
-              {(Object.keys(roleLabels) as UserRole[]).map(r => {
-                const item = roleLabels[r];
-                const ItemIcon = item.icon;
-                const isSelected = activeRole === r;
-                return (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => {
-                      switchRole(r);
-                      setShowRoleMenu(false);
-                    }}
-                    className={`w-full flex items-center justify-between px-3 py-2 text-left hover:bg-slate-50 ${isSelected ? 'bg-brand-50/60 font-semibold text-brand' : 'text-ink-primary'}`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <ItemIcon className={`w-4 h-4 ${item.color}`} />
-                      <span>{item.label}</span>
-                    </div>
-                    {isSelected && <span className="text-brand text-xs font-bold">✓</span>}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
 
-        {/* Notifications Icon with Badge */}
-        <div className="relative">
+        {/* Real-Time Centralized Notifications Center */}
+        <div className="relative" ref={notifMenuRef}>
           <button
             type="button"
             onClick={() => setShowNotifDrawer(!showNotifDrawer)}
             className="relative p-1.5 rounded-md text-ink-secondary hover:bg-slate-100 hover:text-ink-primary transition-colors"
+            title="Real-Time System Notifications"
           >
             <Bell className="w-4 h-4" />
             {unreadNotificationCount > 0 && (
-              <span className="absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-brand text-[9px] font-bold text-white leading-none">
+              <span className="absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-brand text-[9px] font-bold text-white leading-none animate-pulse">
                 {unreadNotificationCount}
               </span>
             )}
           </button>
 
-          {/* Notifications Dropdown */}
+          {/* Notifications Dropdown Drawer */}
           {showNotifDrawer && (
             <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-lg bg-white border border-divider shadow-enterprise-lg z-50 overflow-hidden">
               <div className="flex items-center justify-between px-4 py-3 border-b border-divider bg-slate-50">
                 <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-ink-primary">Live Notifications</span>
+                  <span className="text-xs font-bold text-ink-primary">Live Notifications</span>
                   {unreadNotificationCount > 0 && (
                     <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-brand text-white">
                       {unreadNotificationCount} new
                     </span>
                   )}
                 </div>
-                {unreadNotificationCount > 0 && (
+                <div className="flex items-center gap-2">
+                  {unreadNotificationCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={markAllNotificationsRead}
+                      className="text-[11px] font-medium text-brand hover:underline flex items-center gap-1"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" /> Mark read
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={markAllNotificationsRead}
-                    className="text-[11px] font-medium text-brand hover:underline flex items-center gap-1"
+                    onClick={() => dataService.clearReadNotifications()}
+                    className="text-[11px] font-medium text-ink-muted hover:text-rose-600 flex items-center gap-1"
+                    title="Clear read notifications"
                   >
-                    <CheckCheck className="w-3.5 h-3.5" /> Mark all read
+                    <Trash2 className="w-3 h-3" />
                   </button>
-                )}
+                </div>
+              </div>
+
+              {/* Notification Category Filter Tabs */}
+              <div className="flex items-center gap-1 px-3 py-1.5 bg-slate-50/50 border-b border-divider text-[10px] font-semibold overflow-x-auto">
+                {(['ALL', 'ORDERS', 'INVENTORY', 'FINANCE', 'AUTH'] as const).map(cat => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setNotifCategoryFilter(cat)}
+                    className={`px-2 py-0.5 rounded-full whitespace-nowrap transition-colors ${
+                      notifCategoryFilter === cat ? 'bg-brand text-white' : 'text-ink-secondary hover:bg-slate-200'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
               </div>
 
               <div className="max-h-80 overflow-y-auto divide-y divide-divider/70">
-                {notifications.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-ink-muted">No notifications</div>
+                {filteredNotifications.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-ink-muted">
+                    No {notifCategoryFilter !== 'ALL' ? notifCategoryFilter.toLowerCase() : ''} notifications
+                  </div>
                 ) : (
-                  notifications.map(n => (
-                    <div
-                      key={n.id}
-                      onClick={() => markNotificationRead(n.id)}
-                      className={`p-3 text-xs hover:bg-slate-50 transition-colors cursor-pointer ${!n.isRead ? 'bg-brand-50/30' : ''}`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className={`font-semibold ${!n.isRead ? 'text-brand' : 'text-ink-primary'}`}>
-                          {n.title}
-                        </span>
-                        <span className="text-[10px] text-ink-muted whitespace-nowrap">
-                          {formatDateTime(n.timestamp).split(',')[1]}
-                        </span>
+                  filteredNotifications.map(n => {
+                    const isNew = !n.isRead;
+                    return (
+                      <div
+                        key={n.id}
+                        onClick={() => handleNotificationClick(n)}
+                        className={`p-3 text-xs hover:bg-slate-50 transition-colors cursor-pointer ${isNew ? 'bg-brand-50/20' : ''}`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                n.severity === 'error'
+                                  ? 'bg-rose-600'
+                                  : n.severity === 'warning'
+                                  ? 'bg-amber-500'
+                                  : n.severity === 'success'
+                                  ? 'bg-emerald-600'
+                                  : 'bg-brand'
+                              }`}
+                            />
+                            <span className={`font-semibold ${isNew ? 'text-brand' : 'text-ink-primary'}`}>
+                              {n.title}
+                            </span>
+                          </div>
+                          <span className="text-[10px] text-ink-muted whitespace-nowrap font-mono">
+                            {formatDateTime(n.timestamp).split(',')[1]}
+                          </span>
+                        </div>
+                        <p className="text-ink-secondary mt-1 text-[11px] leading-relaxed pl-3">{n.message}</p>
+                        {n.linkToTab && (
+                          <div className="mt-1 pl-3 text-[10px] font-semibold text-brand hover:underline flex items-center gap-1">
+                            <span>View related record</span>
+                            <span>→</span>
+                          </div>
+                        )}
                       </div>
-                      <p className="text-ink-secondary mt-1 text-[11px] leading-relaxed">{n.message}</p>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
           )}
         </div>
 
-        {/* User Badge */}
-        <div className="flex items-center gap-2 pl-2 border-l border-divider">
-          <div className="w-7 h-7 rounded-full bg-brand text-white flex items-center justify-center text-xs font-bold uppercase shadow-sm">
-            {currentUser.name.charAt(0)}
-          </div>
-          <div className="hidden xl:block text-left">
-            <p className="text-xs font-semibold text-ink-primary leading-none truncate max-w-[120px]">{currentUser.name}</p>
-            <p className="text-[10px] text-ink-secondary capitalize mt-0.5">{activeRole.replace('_', ' ')}</p>
-          </div>
+        {/* Authenticated User Menu & Sign Out */}
+        <div className="relative" ref={userMenuRef}>
+          <button
+            type="button"
+            onClick={() => setShowUserMenu(!showUserMenu)}
+            className="flex items-center gap-2 pl-2 border-l border-divider text-left hover:opacity-85 transition-opacity"
+            title="Account Profile & Sign Out"
+          >
+            <div className="w-7 h-7 rounded-full bg-brand text-white flex items-center justify-center text-xs font-bold uppercase shadow-sm">
+              {currentUser.name ? currentUser.name.charAt(0) : 'U'}
+            </div>
+            <div className="hidden xl:block text-left">
+              <p className="text-xs font-semibold text-ink-primary leading-none truncate max-w-[120px]">{currentUser.name}</p>
+              <p className="text-[10px] text-ink-secondary capitalize mt-0.5">{activeRole.replace('_', ' ')}</p>
+            </div>
+          </button>
+
+          {showUserMenu && (
+            <div className="absolute right-0 mt-2 w-64 rounded-lg bg-white border border-divider shadow-enterprise-lg p-3 z-50 text-xs space-y-3">
+              <div className="border-b border-divider pb-2.5">
+                <p className="font-bold text-ink-primary text-sm truncate">{currentUser.name}</p>
+                <p className="text-[11px] text-ink-secondary truncate">{currentUser.email || `${currentUser.phone}@k7enterprise.in`}</p>
+                <div className="flex items-center gap-1.5 mt-2">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-brand/10 text-brand uppercase tracking-wider">
+                    {roleLabels[activeRole]?.label || activeRole}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    Active Session
+                  </span>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-ink-secondary space-y-1">
+                <p><span className="font-semibold text-ink-primary">Business:</span> {settings.businessName || 'K7 Enterprise'}</p>
+                <p><span className="font-semibold text-ink-primary">Hub:</span> {settings.city || 'Thoothukudi'}</p>
+              </div>
+
+              <div className="pt-2 border-t border-divider">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setShowUserMenu(false);
+                    await logout();
+                  }}
+                  className="w-full py-1.5 px-3 rounded-md bg-rose-50 hover:bg-rose-100 text-rose-800 font-bold transition-colors flex items-center justify-center gap-2"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Secure Sign Out</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </header>

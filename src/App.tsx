@@ -31,17 +31,21 @@ import { CustomerAgeingView } from './components/accounting/CustomerAgeingView';
 import { CreditorManagementView } from './components/accounting/CreditorManagementView';
 import { BankCashBookView } from './components/accounting/BankCashBookView';
 import { BankReconciliationView } from './components/bank/BankReconciliationView';
+import { LoginView } from './components/auth/LoginView';
 import { dataService } from './services/dataService';
+import type { UserRole } from './types/auth';
 
 const AppContent: React.FC = () => {
-  const { activeRole } = useAuth();
+  const { isAuthenticated, isLoading, activeRole, currentUser } = useAuth();
   const { addToCart } = useBusiness();
 
   // Initial active tab based on role
-  const getDefaultTab = () => {
-    if (activeRole === 'admin') return 'admin_dashboard';
-    if (activeRole === 'distributor') return 'orders';
-    if (activeRole === 'sales_rep' || activeRole === 'retailer') return 'retailer_catalog';
+  const getDefaultTab = (role: UserRole = activeRole) => {
+    if (role === 'admin') return 'admin_dashboard';
+    if (role === 'distributor') return 'operations_dashboard';
+    if (role === 'sales_rep') return 'orders';
+    if (role === 'retailer') return 'retailer_catalog';
+    if (role === 'delivery') return 'orders';
     return 'orders';
   };
 
@@ -49,12 +53,45 @@ const AppContent: React.FC = () => {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<string | undefined>(undefined);
 
-  // Sync tab when switching roles if unauthorized
+  // Guard access based on active role
+  const isAllowedTab = (tab: string, role: UserRole): boolean => {
+    if (role === 'admin') return true;
+    if (role === 'distributor') {
+      return !['users', 'settings', 'audit'].includes(tab);
+    }
+    if (role === 'sales_rep') {
+      return ['retailer_catalog', 'cart', 'order_history', 'orders', 'collections'].includes(tab);
+    }
+    if (role === 'retailer') {
+      return ['retailer_catalog', 'cart', 'order_history'].includes(tab);
+    }
+    if (role === 'delivery') {
+      return ['orders'].includes(tab);
+    }
+    return false;
+  };
+
+  // Sync tab when switching roles or logging in
   React.useEffect(() => {
-    if (activeRole === 'retailer' && (activeTab.startsWith('admin_') || activeTab.startsWith('accounting_') || activeTab === 'purchases')) {
-      setActiveTab('retailer_catalog');
+    if (!isAllowedTab(activeTab, activeRole)) {
+      setActiveTab(getDefaultTab(activeRole));
     }
   }, [activeRole, activeTab]);
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen w-full bg-slate-100 flex flex-col items-center justify-center p-4">
+        <div className="w-12 h-12 rounded-xl bg-brand text-white font-black text-xl flex items-center justify-center shadow-md animate-pulse mb-3">
+          K7
+        </div>
+        <p className="text-xs font-semibold text-ink-primary">Initializing K7 Enterprises Secure Session...</p>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated || !currentUser || currentUser.id === 'usr_guest') {
+    return <LoginView onSuccess={() => setActiveTab(getDefaultTab(activeRole))} />;
+  }
 
   const handleReorder = (order: any) => {
     for (const it of order.items) {

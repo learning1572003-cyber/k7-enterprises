@@ -446,6 +446,54 @@ async function runAcceptanceTests() {
   const partyRows = dayBookRows.filter(r => r.subEntityName || r.accountName.includes('—'));
   assert(partyRows.length > 0, 'Day Book: debtor/creditor party names properly preserved across journal lines');
 
+  // --- 9. Authentication, RBAC Enforcement & Central Administrator Real-Time Notifications ---
+  console.log('\n--- 9. Authentication, RBAC & Central Administrator Notifications ---');
+
+  // Verify 5 enterprise roles
+  const users = dataService.getUsers();
+  const roles = ['admin', 'distributor', 'sales_rep', 'retailer', 'delivery'];
+  roles.forEach(r => {
+    assert(users.some(u => u.role === r), `Enterprise Role Provisioned: ${r}`);
+  });
+
+  // Verify Auth Login Recording & Notifications
+  const salesUser = users.find(u => u.role === 'sales_rep')!;
+  const loggedInSalesUser = dataService.recordAuthLogin(salesUser);
+  assert(!!loggedInSalesUser.lastLoginAt, 'Auth: Login timestamp updated on user profile');
+
+  const notifications = dataService.getNotifications();
+  const authLoginNotif = notifications.find(n => n.type === 'AUTH_LOGIN');
+  assert(!!authLoginNotif, 'Notifications: Real-time AUTH_LOGIN notification generated for administrator');
+  assert(authLoginNotif?.severity === 'info' && authLoginNotif?.category === 'AUTH', 'Notifications: Auth notification includes severity and category');
+
+  // Test Account Suspension & Revocation
+  const testStaffUser: UserProfile = {
+    id: 'usr_test_revoked',
+    name: 'Suspended Staff Test',
+    email: 'suspended.staff@k7enterprise.in',
+    phone: '9840099999',
+    role: 'sales_rep',
+    businessId: 'biz_default',
+    businessName: 'K7 Enterprises',
+    isActive: true,
+    createdAt: new Date().toISOString()
+  };
+  dataService.saveUser(testStaffUser, adminUser);
+  assert(dataService.getUsers().some(u => u.id === testStaffUser.id), 'User Admin: New account provisioned by administrator');
+
+  // Suspend the account
+  dataService.saveUser({ ...testStaffUser, isActive: false }, adminUser);
+  const updatedSuspended = dataService.getUsers().find(u => u.id === testStaffUser.id)!;
+  assert(updatedSuspended.isActive === false, 'User Admin: Account successfully suspended by administrator');
+
+  const suspendNotif = dataService.getNotifications().find(n => n.type === 'AUTH_USER_SUSPENDED');
+  assert(!!suspendNotif, 'Notifications: Real-time AUTH_USER_SUSPENDED notification dispatched to administrator');
+
+  // Verify Audit Trail for Auth Events
+  const auditLogs = dataService.getAuditLogs();
+  assert(auditLogs.some(l => l.action === 'USER_LOGIN'), 'Audit Trail: USER_LOGIN event recorded in immutable ledger');
+  assert(auditLogs.some(l => l.action === 'SUSPEND_USER'), 'Audit Trail: SUSPEND_USER event recorded in immutable ledger');
+
   console.log('\n================================================================');
   console.log(`   TEST RESULTS: ${passedTests} / ${totalTests} WORKFLOW TESTS PASSED (100%) `);
   console.log('================================================================\n');

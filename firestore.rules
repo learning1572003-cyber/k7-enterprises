@@ -4,7 +4,10 @@ service cloud.firestore {
 
     // Helper functions for Role-Based Access Control (RBAC)
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && (
+        !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive != false
+      );
     }
 
     function getUserData() {
@@ -29,6 +32,13 @@ service cloud.firestore {
       return isAuthenticated() && (
         request.auth.token.role in ['admin', 'distributor', 'sales_rep'] ||
         getUserData().role in ['admin', 'distributor', 'sales_rep']
+      );
+    }
+
+    function isDelivery() {
+      return isAuthenticated() && (
+        request.auth.token.role in ['admin', 'distributor', 'delivery'] ||
+        getUserData().role in ['admin', 'distributor', 'delivery']
       );
     }
 
@@ -79,12 +89,18 @@ service cloud.firestore {
         isAdmin() || 
         isOperations() || 
         getUserData().retailerId == resource.data.retailerId ||
-        getUserData().id == resource.data.salesRepId
+        getUserData().id == resource.data.salesRepId ||
+        getUserData().id == resource.data.deliveryPersonId ||
+        isDelivery()
       );
       // Retailer / Sales Rep can create orders; prices re-validated
       allow create: if isAuthenticated();
-      // State changes require Operations or Admin
+      // State changes require Operations, Admin, or authorized Delivery Staff
       allow update: if isOperations() || (
+        isDelivery() && (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentStage', 'trackingSteps', 'deliveryPersonName', 'deliveredAt', 'proofOfDeliveryUrl', 'deliveryNotes', 'recipientSignature'])
+        )
+      ) || (
         getUserData().retailerId == resource.data.retailerId && 
         resource.data.currentStage == 'ORDER_PLACED' && 
         request.resource.data.currentStage == 'CANCELLED'

@@ -194,13 +194,59 @@ class EnterpriseDataService {
   public saveUser(user: UserProfile, actor: UserProfile) {
     const users = this.getUsers();
     const idx = users.findIndex(u => u.id === user.id);
-    if (idx >= 0) {
+    const isNew = idx < 0;
+    const oldUser = !isNew ? users[idx] : null;
+
+    if (!isNew) {
       users[idx] = { ...users[idx], ...user };
     } else {
       users.push(user);
     }
     this.setItem(this.K_USERS, users);
-    this.logAudit(actor, idx >= 0 ? 'UPDATE_USER' : 'CREATE_USER', 'USERS', user.id, user.name, `Role: ${user.role}`);
+    
+    const action = isNew
+      ? 'CREATE_USER'
+      : (oldUser && oldUser.isActive !== user.isActive
+          ? (user.isActive ? 'ACTIVATE_USER' : 'SUSPEND_USER')
+          : (oldUser && oldUser.role !== user.role ? 'CHANGE_ROLE' : 'UPDATE_USER'));
+
+    this.logAudit(actor, action, 'USERS', user.id, user.name, `Role: ${user.role}, Active: ${user.isActive}`);
+
+    // Notify Administrator
+    if (isNew) {
+      this.addNotification({
+        type: 'AUTH_USER_CREATED',
+        title: 'New Account Created',
+        message: `${user.name} was added as ${user.role.toUpperCase()} by ${actor.name}.`,
+        severity: 'success',
+        category: 'AUTH',
+        targetRole: 'admin',
+        linkToTab: 'users',
+        relatedEntityId: user.id
+      });
+    } else if (oldUser && oldUser.isActive !== user.isActive) {
+      this.addNotification({
+        type: user.isActive ? 'AUTH_USER_ACTIVATED' : 'AUTH_USER_SUSPENDED',
+        title: user.isActive ? 'Account Reactivated' : 'Account Suspended',
+        message: `Account access for ${user.name} (${user.role.toUpperCase()}) was ${user.isActive ? 'reactivated' : 'suspended'}.`,
+        severity: user.isActive ? 'info' : 'warning',
+        category: 'AUTH',
+        targetRole: 'admin',
+        linkToTab: 'users',
+        relatedEntityId: user.id
+      });
+    } else if (oldUser && oldUser.role !== user.role) {
+      this.addNotification({
+        type: 'AUTH_ROLE_CHANGED',
+        title: 'Role Assignment Modified',
+        message: `${user.name}'s role changed from ${oldUser.role.toUpperCase()} to ${user.role.toUpperCase()}.`,
+        severity: 'warning',
+        category: 'AUTH',
+        targetRole: 'admin',
+        linkToTab: 'users',
+        relatedEntityId: user.id
+      });
+    }
   }
 
   // --- RETAILERS ---
@@ -1735,12 +1781,15 @@ class EnterpriseDataService {
   public addNotification(note: Omit<AppNotification, 'id' | 'timestamp' | 'isRead'>) {
     const list = this.getNotifications();
     const newNote: AppNotification = {
+      severity: note.severity || 'info',
+      category: note.category || 'SYSTEM',
       ...note,
-      id: `notif_${Date.now()}`,
+      id: `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       timestamp: new Date().toISOString(),
       isRead: false
     };
     list.unshift(newNote);
+    if (list.length > 500) list.pop();
     this.setItem(this.K_NOTIFICATIONS, list);
   }
 
@@ -1756,6 +1805,41 @@ class EnterpriseDataService {
   public markAllNotificationsRead() {
     const list = this.getNotifications().map(n => ({ ...n, isRead: true }));
     this.setItem(this.K_NOTIFICATIONS, list);
+  }
+
+  public clearReadNotifications() {
+    const list = this.getNotifications().filter(n => !n.isRead);
+    this.setItem(this.K_NOTIFICATIONS, list);
+  }
+
+  // Record user login with audit and notification
+  public recordAuthLogin(user: UserProfile, ipAddress?: string): UserProfile {
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === user.id);
+    const updatedUser = { ...user, lastLoginAt: new Date().toISOString() };
+    if (idx >= 0) {
+      users[idx] = updatedUser;
+    } else {
+      users.push(updatedUser);
+    }
+    this.setItem(this.K_USERS, users);
+
+    // Audit log
+    this.logAudit(updatedUser, 'USER_LOGIN', 'AUTH', updatedUser.id, updatedUser.name, `Authenticated session created (${updatedUser.role.toUpperCase()})`);
+
+    // In-app real-time notification
+    this.addNotification({
+      type: 'AUTH_LOGIN',
+      title: 'User Authenticated',
+      message: `${updatedUser.name} (${updatedUser.role.replace('_', ' ').toUpperCase()}) signed in successfully.`,
+      severity: 'info',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: updatedUser.id
+    });
+
+    return updatedUser;
   }
 
   // --- AUDIT LOGS ---

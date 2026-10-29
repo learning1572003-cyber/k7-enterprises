@@ -52,10 +52,55 @@ export const CLEAN_USERS: UserProfile[] = [
     id: 'usr_admin',
     name: 'System Administrator',
     email: 'admin@k7enterprise.in',
-    phone: '',
+    phone: '9840012345',
     role: 'admin',
     businessId: 'biz_default',
-    businessName: '',
+    businessName: 'K7 Enterprises',
+    isActive: true,
+    createdAt: new Date().toISOString()
+  },
+  {
+    id: 'usr_ops',
+    name: 'Operations Manager',
+    email: 'operations@k7enterprise.in',
+    phone: '9840054321',
+    role: 'distributor',
+    businessId: 'biz_default',
+    businessName: 'K7 Enterprises',
+    isActive: true,
+    createdAt: new Date().toISOString()
+  },
+  {
+    id: 'usr_sales',
+    name: 'M. Senthil (Sales Officer)',
+    email: 'sales@k7enterprise.in',
+    phone: '9840098765',
+    role: 'sales_rep',
+    businessId: 'biz_default',
+    businessName: 'K7 Enterprises',
+    isActive: true,
+    createdAt: new Date().toISOString()
+  },
+  {
+    id: 'usr_retailer',
+    name: 'Selvam Super Store (Retailer)',
+    email: 'retailer@k7enterprise.in',
+    phone: '9840011223',
+    role: 'retailer',
+    retailShopName: 'Selvam Super Store',
+    businessId: 'biz_default',
+    businessName: 'K7 Enterprises',
+    isActive: true,
+    createdAt: new Date().toISOString()
+  },
+  {
+    id: 'usr_delivery',
+    name: 'K. Murugan (Delivery Staff)',
+    email: 'delivery@k7enterprise.in',
+    phone: '9840033445',
+    role: 'delivery',
+    businessId: 'biz_default',
+    businessName: 'K7 Enterprises',
     isActive: true,
     createdAt: new Date().toISOString()
   }

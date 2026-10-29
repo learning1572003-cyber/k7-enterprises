@@ -7,7 +7,21 @@ export type NotificationType =
   | 'NEAR_EXPIRY_ALERT'
   | 'CREDIT_LIMIT_EXCEEDED'
   | 'RECONCILIATION_PENDING'
-  | 'SYSTEM_ALERT';
+  | 'SYSTEM_ALERT'
+  | 'AUTH_LOGIN'
+  | 'AUTH_USER_CREATED'
+  | 'AUTH_ROLE_CHANGED'
+  | 'AUTH_USER_SUSPENDED'
+  | 'AUTH_USER_ACTIVATED'
+  | 'PURCHASE_PO_CREATED'
+  | 'PURCHASE_GRN_POSTED'
+  | 'SUPPLIER_PAYMENT_RECORDED'
+  | 'EXPENSE_RECORDED'
+  | 'VOUCHER_POSTED'
+  | 'BANK_STATEMENT_IMPORTED'
+  | 'DELIVERY_DISPATCHED'
+  | 'DELIVERY_COMPLETED'
+  | 'DELIVERY_FAILED';
 
 export interface AppNotification {
   id: string;
@@ -16,6 +30,8 @@ export interface AppNotification {
   message: string;
   timestamp: string;
   isRead: boolean;
+  severity?: 'info' | 'warning' | 'success' | 'error';
+  category?: 'ORDERS' | 'INVENTORY' | 'FINANCE' | 'AUTH' | 'SYSTEM';
   targetRole?: string;
   targetUserId?: string;
   linkToTab?: string;
@@ -29,9 +45,10 @@ export interface AuditLog {
   userName: string;
   userRole: string;
   action: string;
-  module: 'CATALOGUE' | 'ORDERS' | 'INVENTORY' | 'PURCHASE' | 'ACCOUNTING' | 'USERS' | 'BANK_REC' | 'CREDIT' | 'BUSINESS';
+  module: 'CATALOGUE' | 'ORDERS' | 'INVENTORY' | 'PURCHASE' | 'ACCOUNTING' | 'USERS' | 'BANK_REC' | 'CREDIT' | 'BUSINESS' | 'AUTH';
   entityId: string;
   entityName: string;
   details: string;
+  outcome?: 'SUCCESS' | 'FAILURE' | 'DENIED';
   ipAddress?: string;
 }

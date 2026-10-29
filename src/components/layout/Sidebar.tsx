@@ -42,6 +42,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Role access conditions
   const showAdmin = activeRole === 'admin';
   const showOperations = activeRole === 'admin' || activeRole === 'distributor';
+  const showSalesOfficer = activeRole === 'sales_rep';
+  const showDelivery = activeRole === 'delivery';
   const showOrdering = activeRole === 'retailer' || activeRole === 'sales_rep' || activeRole === 'admin';
   const showAccounting = activeRole === 'admin' || activeRole === 'distributor';
 
@@ -141,6 +143,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <NavItem id="inventory" label="Inventory Ledger & FEFO" icon={Package} />
               <NavItem id="orders" label="Sales Orders & Delivery" icon={Truck} />
               <NavItem id="collections" label="Collections & Expenses" icon={DollarSign} />
+            </div>
+          )}
+
+          {/* FIELD SALES OFFICER OPERATIONS */}
+          {showSalesOfficer && (
+            <div>
+              <SectionHeader label="Field Sales Operations" />
+              <NavItem id="orders" label="Sales Orders & Deliveries" icon={Truck} />
+              <NavItem id="collections" label="Collections & Daily Cash" icon={DollarSign} />
+            </div>
+          )}
+
+          {/* DELIVERY STAFF PANEL */}
+          {showDelivery && (
+            <div>
+              <SectionHeader label="Van Delivery Fleet" />
+              <NavItem id="orders" label="Assigned Deliveries & POD" icon={Truck} />
             </div>
           )}
 
