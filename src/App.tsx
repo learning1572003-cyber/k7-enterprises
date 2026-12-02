@@ -53,6 +53,7 @@ const AppContent: React.FC = () => {
   const [activeTab, setActiveTab] = useState<string>(getDefaultTab());
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<string | undefined>(undefined);
+  const wasAllowedRef = React.useRef(false);
 
   // Guard access based on active role
   const isAllowedTab = (tab: string, role: UserRole): boolean => {
@@ -72,12 +73,16 @@ const AppContent: React.FC = () => {
     return false;
   };
 
-  // Sync tab when switching roles or logging in
+  // Sync tab when transitioning into an allowed session or switching roles
   React.useEffect(() => {
-    if (!isAllowedTab(activeTab, activeRole)) {
+    const isNowAllowed = isAuthenticated && accessState === 'ALLOWED';
+    if (isNowAllowed && !wasAllowedRef.current) {
+      setActiveTab(getDefaultTab(activeRole));
+    } else if (!isAllowedTab(activeTab, activeRole)) {
       setActiveTab(getDefaultTab(activeRole));
     }
-  }, [activeRole, activeTab]);
+    wasAllowedRef.current = isNowAllowed;
+  }, [isAuthenticated, accessState, activeRole, activeTab]);
 
   if (isLoading) {
     return (
@@ -91,7 +96,7 @@ const AppContent: React.FC = () => {
   }
 
   if (!isAuthenticated || !currentUser || currentUser.id === 'usr_guest') {
-    return <LoginView onSuccess={() => setActiveTab(getDefaultTab(activeRole))} />;
+    return <LoginView />;
   }
 
   // Block unverified, pending, rejected, and suspended users from all business modules

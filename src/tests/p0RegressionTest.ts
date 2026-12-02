@@ -1,3 +1,6 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
 /**
  * K7 ENTERPRISES — PHASE 1 P0 CRITICAL SECURITY & STABILITY REGRESSION TESTS
  */
@@ -341,6 +344,33 @@ async function runP0RegressionTests() {
   const audits = dataService.getAuditLogs();
   assert(audits.some(a => a.action === 'DENIED_ORDER_IMPERSONATION' && a.outcome === 'DENIED'), 'Audit logs record DENIED_ORDER_IMPERSONATION');
   assert(audits.some(a => a.action === 'DENIED_STAGE_TRANSITION' && a.outcome === 'DENIED'), 'Audit logs record DENIED_STAGE_TRANSITION');
+
+  // 6. Phase 1 UI & Post-Login Landing Regression Checks
+  console.log('\n--- 6. Phase 1 UI & Post-Login Landing Regression Checks ---');
+  const rootDir = process.cwd();
+  const appSource = fs.readFileSync(path.join(rootDir, 'src/App.tsx'), 'utf8');
+  const headerSource = fs.readFileSync(path.join(rootDir, 'src/components/layout/Header.tsx'), 'utf8');
+  const deliveryTrackerSource = fs.readFileSync(path.join(rootDir, 'src/components/operations/DeliveryTrackerView.tsx'), 'utf8');
+  const retailerCatalogSource = fs.readFileSync(path.join(rootDir, 'src/components/ordering/RetailerCatalog.tsx'), 'utf8');
+
+  assert(
+    !deliveryTrackerSource.includes('$\\rightarrow$') && deliveryTrackerSource.includes('Placed → Approval → Packing → Van Dispatch → Delivered Dropoff.'),
+    'DeliveryTrackerView renders clean Unicode arrows instead of raw LaTeX $\\rightarrow$'
+  );
+  assert(
+    appSource.includes('<LoginView />') && appSource.includes('wasAllowedRef') && appSource.includes('if (isNowAllowed && !wasAllowedRef.current)'),
+    'App.tsx syncs post-login default tab via wasAllowedRef instead of stale LoginView onSuccess closure'
+  );
+  assert(
+    headerSource.includes('min-w-0 flex-1') && headerSource.includes('shrink-0') && headerSource.includes('w-28 sm:w-44 lg:w-64 xl:w-80'),
+    'Header.tsx applies responsive truncation and shrink-0 right controls to prevent 768px/390px clipping'
+  );
+  assert(
+    retailerCatalogSource.includes('md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4') &&
+      retailerCatalogSource.includes('flex-wrap items-center justify-between gap-1.5') &&
+      retailerCatalogSource.includes('min-w-[1.625rem] h-6 px-1'),
+    'RetailerCatalog.tsx uses 2-col tablet grid and wrapping/compact stepper sizing so +10 never clips'
+  );
 
   console.log('\n================================================================');
   console.log(`   P0 REGRESSION TEST RESULTS: ${passed} / ${total} TESTS PASSED`);

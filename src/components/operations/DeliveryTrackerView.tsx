@@ -113,7 +113,7 @@ export const DeliveryTrackerView: React.FC = () => {
             <Truck className="w-5 h-5 text-brand" /> 11-Stage Distribution & Delivery Management
           </h2>
           <p className="text-xs text-ink-secondary mt-0.5">
-            Strict lifecycle control: Placed $\rightarrow$ Approval $\rightarrow$ Packing $\rightarrow$ Van Dispatch $\rightarrow$ Delivered Dropoff.
+            Strict lifecycle control: Placed → Approval → Packing → Van Dispatch → Delivered Dropoff.
           </p>
         </div>
       </div>
