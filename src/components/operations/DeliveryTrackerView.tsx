@@ -14,9 +14,10 @@ import { Truck, Check, X, Printer, Search, ShieldAlert, ArrowRight, UserCheck, P
 import { downloadInvoicePDF } from '../../utils/invoiceGenerator';
 
 export const DeliveryTrackerView: React.FC = () => {
-  const { currentUser, isAdmin, isOperations, isDelivery } = useAuth();
+  const { currentUser, isAdmin, isOperations, isDelivery, isSalesRep, isRetailer } = useAuth();
   const { settings } = useBusiness();
   const [orders, setOrders] = useState<SalesOrder[]>(dataService.getOrders());
+  const [retailers, setRetailers] = useState(() => dataService.getRetailers());
   const [selectedOrder, setSelectedOrder] = useState<SalesOrder | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -31,15 +32,21 @@ export const DeliveryTrackerView: React.FC = () => {
   const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
 
   useEffect(() => {
-    return dataService.subscribe('k7_orders', () => {
+    return dataService.subscribe('*', () => {
       const refreshed = dataService.getOrders();
       setOrders(refreshed);
-      if (selectedOrder) {
-        const found = refreshed.find(o => o.id === selectedOrder.id);
-        if (found) setSelectedOrder(found);
-      }
+      setRetailers(dataService.getRetailers());
+      setSelectedOrder(prev => (prev ? refreshed.find(o => o.id === prev.id) || null : null));
     });
-  }, [selectedOrder]);
+  }, []);
+
+  if (isRetailer) {
+    return (
+      <div className="bg-surface border border-divider rounded-lg p-8 text-center text-xs text-ink-secondary">
+        Retailer accounts cannot access the distribution operations delivery console. Use &quot;My Orders &amp; Invoices&quot; to track your deliveries.
+      </div>
+    );
+  }
 
   const handleOpenTransitionModal = (order: SalesOrder, nextStage: DeliveryStage) => {
     setSelectedOrder(order);
@@ -71,7 +78,23 @@ export const DeliveryTrackerView: React.FC = () => {
     setIsTransitionModalOpen(false);
   };
 
-  const filteredOrders = orders.filter(o => {
+  const roleScopedOrders = orders.filter(o => {
+    if (isAdmin || isOperations) return true;
+    if (isSalesRep) {
+      const assignedRetailerIds = new Set(
+        retailers.filter(r => r.assignedSalesRepId === currentUser.id).map(r => r.id)
+      );
+      return o.salesRepId === currentUser.id || assignedRetailerIds.has(o.retailerId);
+    }
+    if (isDelivery) {
+      const isDeliveryPhase = ['DISPATCHED', 'OUT_FOR_DELIVERY', 'DELIVERED', 'FAILED_DELIVERY'].includes(o.currentStage);
+      const matchesDriver = !o.assignedDeliveryPersonId || o.assignedDeliveryPersonId === currentUser.id;
+      return isDeliveryPhase && matchesDriver;
+    }
+    return false;
+  });
+
+  const filteredOrders = roleScopedOrders.filter(o => {
     const matchesFilter = statusFilter === 'ALL' || o.currentStage === statusFilter;
     const matchesSearch =
       o.orderNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -290,7 +313,7 @@ export const DeliveryTrackerView: React.FC = () => {
                   )}
 
                   {/* DISPATCHED -> OUT_FOR_DELIVERY */}
-                  {selectedOrder.currentStage === 'DISPATCHED' && (
+                  {selectedOrder.currentStage === 'DISPATCHED' && (isAdmin || isOperations || isDelivery) && (
                     <Button
                       variant="primary"
                       size="sm"
@@ -302,20 +325,23 @@ export const DeliveryTrackerView: React.FC = () => {
                   )}
 
                   {/* OUT_FOR_DELIVERY -> DELIVERED */}
-                  {(selectedOrder.currentStage === 'OUT_FOR_DELIVERY' || selectedOrder.currentStage === 'DISPATCHED') && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      icon={Check}
-                      onClick={() => handleOpenTransitionModal(selectedOrder, 'DELIVERED')}
-                    >
-                      Confirm Delivery Dropoff
-                    </Button>
-                  )}
+                  {(selectedOrder.currentStage === 'OUT_FOR_DELIVERY' || selectedOrder.currentStage === 'DISPATCHED') &&
+                    (isAdmin || isOperations || isDelivery) && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        icon={Check}
+                        onClick={() => handleOpenTransitionModal(selectedOrder, 'DELIVERED')}
+                      >
+                        Confirm Delivery Dropoff
+                      </Button>
+                    )}
 
-                  {/* Cancel option (only if not already dispatched or delivered) */}
-                  {selectedOrder.currentStage !== 'DELIVERED' &&
+                  {/* Cancel option (only Admin/Operations, and only before DISPATCHED) */}
+                  {(isAdmin || isOperations) &&
+                    selectedOrder.currentStage !== 'DELIVERED' &&
                     selectedOrder.currentStage !== 'DISPATCHED' &&
+                    selectedOrder.currentStage !== 'OUT_FOR_DELIVERY' &&
                     selectedOrder.currentStage !== 'CANCELLED' && (
                       <Button
                         variant="outline"

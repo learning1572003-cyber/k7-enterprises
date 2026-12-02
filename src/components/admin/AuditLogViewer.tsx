@@ -49,6 +49,7 @@ export const AuditLogViewer: React.FC = () => {
             className="text-xs p-1.5 border border-divider rounded bg-surface focus:outline-none focus:border-brand"
           >
             <option value="ALL">All Modules ({logs.length})</option>
+            <option value="AUTH">Authentication & Approvals</option>
             <option value="ORDERS">Sales & Orders</option>
             <option value="INVENTORY">Inventory & Movements</option>
             <option value="PURCHASE">Purchases & GRN</option>

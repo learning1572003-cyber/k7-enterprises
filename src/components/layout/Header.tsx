@@ -267,8 +267,8 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
           )}
         </div>
 
-        {/* Developer Testing Role Switcher (Visible ONLY to Administrator in Development Mode) */}
-        {isDevTestMode && isAdmin && (
+        {/* Developer Testing Role Switcher (Strictly Development Mode & Admin Only) */}
+        {import.meta.env.DEV && isDevTestMode && isAdmin && (
           <div className="relative">
             <button
               type="button"

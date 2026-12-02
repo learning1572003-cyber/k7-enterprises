@@ -2,22 +2,45 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper functions for Role-Based Access Control (RBAC)
-    function isAuthenticated() {
-      return request.auth != null && (
-        !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive != false
-      );
-    }
-
     function getUserData() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    function isAdmin() {
+    function hasActiveProfile() {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        getUserData().status == 'ACTIVE' &&
+        getUserData().isActive == true;
+    }
+
+    // Strict gate: blocks unverified, PENDING, REJECTED, and SUSPENDED users from all business modules
+    function isAuthenticated() {
+      return hasActiveProfile() && (
+        request.auth.token.email_verified == true ||
+        getUserData().emailVerified == true
+      );
+    }
+
+    function isMainAdmin() {
       return isAuthenticated() && (
-        request.auth.token.role == 'admin' ||
-        getUserData().role == 'admin'
+        request.auth.token.isMainAdmin == true ||
+        (getUserData().role == 'admin' && getUserData().isMainAdmin == true)
+      );
+    }
+
+    function isDelegateOrMainAdmin() {
+      return isAuthenticated() && (
+        isMainAdmin() ||
+        (getUserData().role == 'admin' && getUserData().isDelegate == true)
+      );
+    }
+
+    function isAdmin() {
+      return isDelegateOrMainAdmin() || (
+        isAuthenticated() && (
+          request.auth.token.role == 'admin' ||
+          getUserData().role == 'admin'
+        )
       );
     }
 
@@ -56,12 +79,61 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // User Accounts & Roles
+    // User Accounts, Verification, Approvals & Delegate Governance
     match /users/{userId} {
-      allow read: if isAuthenticated();
-      // Only Admin can assign or alter roles and permissions
-      allow create, delete: if isAdmin();
-      allow update: if isAdmin() || (request.auth.uid == userId && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isActive', 'businessId']));
+      // Users can always read their own profile (to display status screen); admins/delegates can read all
+      allow read: if request.auth != null && (request.auth.uid == userId || isDelegateOrMainAdmin());
+
+      // Self-registration: strictly unprivileged PENDING retailer with no password storage
+      allow create: if (
+        request.auth != null &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.role == 'retailer' &&
+        request.resource.data.status == 'PENDING' &&
+        request.resource.data.isActive == false &&
+        request.resource.data.isMainAdmin == false &&
+        request.resource.data.isDelegate == false &&
+        !request.resource.data.keys().hasAny(['password', 'passwordHash'])
+      ) || (
+        isDelegateOrMainAdmin() &&
+        !request.resource.data.keys().hasAny(['password', 'passwordHash']) &&
+        (isMainAdmin() || (request.resource.data.role != 'admin' && request.resource.data.isDelegate == false && request.resource.data.isMainAdmin == false))
+      );
+
+      allow update: if !request.resource.data.keys().hasAny(['password', 'passwordHash']) && (
+        // Self-update: never alter role, status, delegate flags, or audit fields; emailVerified may sync from verified token
+        (
+          request.auth != null &&
+          request.auth.uid == userId &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'role', 'status', 'isActive', 'isDelegate', 'isMainAdmin',
+            'delegatedBy', 'delegatedAt', 'approvedBy', 'approvedAt',
+            'rejectedBy', 'rejectedAt', 'rejectionReason', 'businessId', 'uid'
+          ]) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['emailVerified']) ||
+            (request.auth.token.email_verified == true && request.resource.data.emailVerified == true)
+          )
+        ) ||
+        // Main Admin: can approve verified users, assign any role, and appoint/revoke delegates (cannot self-modify privileges)
+        (
+          isMainAdmin() &&
+          request.auth.uid != userId &&
+          (request.resource.data.status != 'ACTIVE' || request.resource.data.emailVerified == true)
+        ) ||
+        // Authorized Delegate: can approve/reject/suspend non-Main-Admin users and assign non-admin roles after email verification
+        (
+          isDelegateOrMainAdmin() &&
+          request.auth.uid != userId &&
+          resource.data.isMainAdmin != true &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isDelegate', 'isMainAdmin', 'delegatedBy', 'delegatedAt']) &&
+          (request.resource.data.role != 'admin' || resource.data.role == 'admin') &&
+          (request.resource.data.status != 'ACTIVE' || request.resource.data.emailVerified == true)
+        )
+      );
+
+      allow delete: if isMainAdmin() && request.auth.uid != userId;
     }
 
     // Retailers Directory
@@ -72,37 +144,36 @@ service cloud.firestore {
 
     // Suppliers (Aachi Depots)
     match /suppliers/{supplierId} {
-      allow read: if isOperations();
-      allow write: if isOperations();
+      allow read, write: if isOperations();
     }
 
     // Products & Pricing Catalogue
     match /products/{productId} {
       allow read: if isAuthenticated();
-      // Only Admin and Operations can modify products, prices, or batches
       allow create, update, delete: if isAdmin() || isOperations();
     }
 
     // Sales Orders
     match /salesOrders/{orderId} {
       allow read: if isAuthenticated() && (
-        isAdmin() || 
-        isOperations() || 
+        isAdmin() ||
+        isOperations() ||
         getUserData().retailerId == resource.data.retailerId ||
         getUserData().id == resource.data.salesRepId ||
-        getUserData().id == resource.data.deliveryPersonId ||
+        getUserData().id == resource.data.assignedDeliveryPersonId ||
         isDelivery()
       );
-      // Retailer / Sales Rep can create orders; prices re-validated
       allow create: if isAuthenticated();
-      // State changes require Operations, Admin, or authorized Delivery Staff
       allow update: if isOperations() || (
-        isDelivery() && (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentStage', 'trackingSteps', 'deliveryPersonName', 'deliveredAt', 'proofOfDeliveryUrl', 'deliveryNotes', 'recipientSignature'])
-        )
+        isDelivery() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'currentStage', 'stageHistory', 'assignedDeliveryPersonId',
+          'assignedDeliveryPersonName', 'deliveryConfirmationNotes',
+          'recipientSignatureName', 'updatedAt'
+        ])
       ) || (
-        getUserData().retailerId == resource.data.retailerId && 
-        resource.data.currentStage == 'ORDER_PLACED' && 
+        getUserData().retailerId == resource.data.retailerId &&
+        resource.data.currentStage == 'ORDER_PLACED' &&
         request.resource.data.currentStage == 'CANCELLED'
       );
       allow delete: if isAdmin();
@@ -125,7 +196,6 @@ service cloud.firestore {
     // Auditable Inventory Movements (Immutable ledger)
     match /inventoryMovements/{movId} {
       allow read: if isOperations();
-      // Append-only ledger; cannot update or delete movements
       allow create: if isOperations();
       allow update, delete: if false;
     }
@@ -137,9 +207,7 @@ service cloud.firestore {
     }
     match /journalEntries/{entryId} {
       allow read: if isOperations();
-      // Double-entry entries can only be appended by authorized accounting operations
       allow create: if isOperations();
-      // Posted transactions cannot be deleted; must post reversal
       allow update, delete: if false;
     }
 
@@ -162,13 +230,20 @@ service cloud.firestore {
     // Notifications & Audit Logs
     match /notifications/{notifId} {
       allow read: if isAuthenticated();
-      allow create, update: if isAuthenticated();
+      allow create: if request.auth != null && (
+        isAuthenticated() ||
+        request.resource.data.type in ['AUTH_USER_REGISTERED', 'AUTH_EMAIL_VERIFIED']
+      );
+      allow update: if isAuthenticated();
       allow delete: if isAdmin();
     }
     match /auditLogs/{logId} {
       allow read: if isAdmin();
       // Append-only audit trail
-      allow create: if isAuthenticated();
+      allow create: if request.auth != null && (
+        isAuthenticated() ||
+        (request.resource.data.userId == request.auth.uid && request.resource.data.module == 'AUTH')
+      );
       allow update, delete: if false;
     }
   }

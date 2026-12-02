@@ -32,11 +32,12 @@ import { CreditorManagementView } from './components/accounting/CreditorManageme
 import { BankCashBookView } from './components/accounting/BankCashBookView';
 import { BankReconciliationView } from './components/bank/BankReconciliationView';
 import { LoginView } from './components/auth/LoginView';
+import { AccountStatusView } from './components/auth/AccountStatusView';
 import { dataService } from './services/dataService';
 import type { UserRole } from './types/auth';
 
 const AppContent: React.FC = () => {
-  const { isAuthenticated, isLoading, activeRole, currentUser } = useAuth();
+  const { isAuthenticated, isLoading, accessState, activeRole, currentUser } = useAuth();
   const { addToCart } = useBusiness();
 
   // Initial active tab based on role
@@ -91,6 +92,11 @@ const AppContent: React.FC = () => {
 
   if (!isAuthenticated || !currentUser || currentUser.id === 'usr_guest') {
     return <LoginView onSuccess={() => setActiveTab(getDefaultTab(activeRole))} />;
+  }
+
+  // Block unverified, pending, rejected, and suspended users from all business modules
+  if (accessState !== 'ALLOWED') {
+    return <AccountStatusView />;
   }
 
   const handleReorder = (order: any) => {

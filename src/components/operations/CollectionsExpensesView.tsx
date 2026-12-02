@@ -13,7 +13,8 @@ import { formatDate, getTodayDateString, formatDateTime } from '../../utils/date
 import { DollarSign, Plus, ArrowDownRight, ArrowUpRight, Landmark, Receipt, Fuel } from 'lucide-react';
 
 export const CollectionsExpensesView: React.FC = () => {
-  const { currentUser } = useAuth();
+  const { currentUser, isAdmin, isOperations } = useAuth();
+  const canManageExpensesAndClosing = isAdmin || isOperations;
   const [receipts, setReceipts] = useState<CollectionReceipt[]>(dataService.getCollectionReceipts());
   const [expenses, setExpenses] = useState<PettyExpense[]>(dataService.getPettyExpenses());
   const [retailers, setRetailers] = useState<Retailer[]>(dataService.getRetailers());
@@ -60,38 +61,50 @@ export const CollectionsExpensesView: React.FC = () => {
     const ret = retailers.find(r => r.id === recRetailerId);
     if (!ret) return;
 
-    dataService.recordCollectionReceipt({
-      date: getTodayDateString(),
-      retailerId: ret.id,
-      retailerShopName: ret.shopName,
-      amount: Number(recAmount),
-      paymentMethod: recMethod,
-      referenceNumber: recReference || `UTR-${Date.now().toString().slice(-6)}`,
-      depositToAccountId: recAccountId,
-      settledInvoices: [],
-      collectedByUserId: currentUser.id,
-      collectedByUserName: currentUser.name,
-      isVerified: true
-    }, currentUser);
+    try {
+      dataService.recordCollectionReceipt({
+        date: getTodayDateString(),
+        retailerId: ret.id,
+        retailerShopName: ret.shopName,
+        amount: Number(recAmount),
+        paymentMethod: recMethod,
+        referenceNumber: recReference || `UTR-${Date.now().toString().slice(-6)}`,
+        depositToAccountId: recAccountId,
+        settledInvoices: [],
+        collectedByUserId: currentUser.id,
+        collectedByUserName: currentUser.name,
+        isVerified: canManageExpensesAndClosing
+      }, currentUser);
 
-    setIsReceiptModalOpen(false);
-    setRecReference('');
+      setIsReceiptModalOpen(false);
+      setRecReference('');
+    } catch (err: any) {
+      alert(err?.message || 'Unable to record collection receipt.');
+    }
   };
 
   const handlePostExpense = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageExpensesAndClosing) {
+      alert('Only Administrator or Operations Manager can record expenses.');
+      return;
+    }
 
-    dataService.recordPettyExpense({
-      date: getTodayDateString(),
-      category: expCategory,
-      amount: Number(expAmount),
-      paidFromAccountId: expPaidFrom,
-      paidTo: expPaidTo,
-      description: expDescription,
-      approvedBy: currentUser.name
-    }, currentUser);
+    try {
+      dataService.recordPettyExpense({
+        date: getTodayDateString(),
+        category: expCategory,
+        amount: Number(expAmount),
+        paidFromAccountId: expPaidFrom,
+        paidTo: expPaidTo,
+        description: expDescription,
+        approvedBy: currentUser.name
+      }, currentUser);
 
-    setIsExpenseModalOpen(false);
+      setIsExpenseModalOpen(false);
+    } catch (err: any) {
+      alert(err?.message || 'Unable to record expense.');
+    }
   };
 
   return (
@@ -108,14 +121,16 @@ export const CollectionsExpensesView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            icon={Plus}
-            onClick={() => setIsExpenseModalOpen(true)}
-          >
-            Record Expense
-          </Button>
+          {canManageExpensesAndClosing && (
+            <Button
+              variant="outline"
+              size="sm"
+              icon={Plus}
+              onClick={() => setIsExpenseModalOpen(true)}
+            >
+              Record Expense
+            </Button>
+          )}
           <Button
             variant="primary"
             size="sm"
@@ -170,24 +185,28 @@ export const CollectionsExpensesView: React.FC = () => {
         >
           Customer Collections ({receipts.length})
         </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('expenses')}
-          className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
-            activeTab === 'expenses' ? 'bg-brand text-white shadow-sm' : 'bg-surface text-ink-secondary hover:bg-slate-100'
-          }`}
-        >
-          Petty & Delivery Expenses ({expenses.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('cash_closing')}
-          className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
-            activeTab === 'cash_closing' ? 'bg-brand text-white shadow-sm' : 'bg-surface text-ink-secondary hover:bg-slate-100'
-          }`}
-        >
-          Daily Cash Book Closing
-        </button>
+        {canManageExpensesAndClosing && (
+          <>
+            <button
+              type="button"
+              onClick={() => setActiveTab('expenses')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                activeTab === 'expenses' ? 'bg-brand text-white shadow-sm' : 'bg-surface text-ink-secondary hover:bg-slate-100'
+              }`}
+            >
+              Petty & Delivery Expenses ({expenses.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('cash_closing')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                activeTab === 'cash_closing' ? 'bg-brand text-white shadow-sm' : 'bg-surface text-ink-secondary hover:bg-slate-100'
+              }`}
+            >
+              Daily Cash Book Closing
+            </button>
+          </>
+        )}
       </div>
 
       {/* Tab 1: Collections */}

@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "npx tsx src/tests/acceptanceWorkflowTest.ts",
+    "test": "npx tsx src/tests/acceptanceWorkflowTest.ts && npx tsx src/tests/authSecurityTest.ts && npx tsx src/tests/p0RegressionTest.ts",
     "lint": "oxlint",
     "preview": "vite preview"
   },

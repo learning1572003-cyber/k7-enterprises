@@ -89,9 +89,13 @@ export const ProductCatalogManager: React.FC = () => {
       return;
     }
 
-    // 2. Validate file size (max 5MB)
+    // 2. Validate file size (max 5MB; warn/cap local fallback above 1.5MB to avoid localStorage quota exhaustion)
     if (file.size > 5 * 1024 * 1024) {
       setUploadError('Image size exceeds 5MB limit. Please upload a smaller compressed image.');
+      return;
+    }
+    if (file.size > 1.5 * 1024 * 1024) {
+      setUploadError('Image exceeds 1.5MB local storage safety limit; please use a compressed image under 1.5MB.');
       return;
     }
 
@@ -153,8 +157,13 @@ export const ProductCatalogManager: React.FC = () => {
       updatedAt: new Date().toISOString()
     };
 
-    dataService.saveProduct(productToSave, currentUser);
-    setIsModalOpen(false);
+    try {
+      dataService.saveProduct(productToSave, currentUser);
+      setUploadError('');
+      setIsModalOpen(false);
+    } catch (err: any) {
+      setUploadError(err?.message || 'Failed to save product. Browser storage quota may be full — try a smaller image.');
+    }
   };
 
   const handleArchiveProduct = (prod: Product) => {
