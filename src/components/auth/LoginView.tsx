@@ -10,9 +10,6 @@ import {
   ShieldCheck,
   AlertCircle,
   CheckCircle2,
-  UserCheck,
-  Store,
-  Truck,
   ArrowRight,
   Loader2,
   User,
@@ -26,14 +23,14 @@ interface LoginViewProps {
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
-  const { login, register, forgotPassword, isDevTestMode } = useAuth();
+  const { login, register, forgotPassword } = useAuth();
 
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
 
-  // Sign-In state
+  // Sign-In state — always starts empty with Remember Me unchecked
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
   // Registration state
@@ -55,6 +52,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
   const [isResetLoading, setIsResetLoading] = useState(false);
   const [resetStatus, setResetStatus] = useState<{ type: 'idle' | 'success' | 'error'; message?: string }>({ type: 'idle' });
 
+  const clearAuthForms = () => {
+    setIdentifier('');
+    setPassword('');
+    setRememberMe(false);
+    setErrorMessage('');
+    setSuccessMessage('');
+  };
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
@@ -72,6 +77,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
         setErrorMessage(res.message || 'Authentication failed. Please verify your credentials.');
       } else {
         setSuccessMessage('Authentication successful. Checking account access...');
+        setPassword('');
         if (onSuccess) {
           onSuccess();
         }
@@ -102,6 +108,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
         setErrorMessage(res.message || 'Registration failed.');
       } else {
         setSuccessMessage(res.message || 'Account registered. Please verify your email.');
+        setRegPassword('');
+        setRegConfirmPassword('');
       }
     } catch (err: any) {
       setErrorMessage(err.message || 'Registration request failed.');
@@ -134,17 +142,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
     }
   };
 
-  // Strictly excluded in production builds via import.meta.env.DEV dead-code elimination
-  const devRolePills = import.meta.env.DEV
-    ? [
-        { role: 'admin', label: 'Admin', email: 'admin@k7enterprise.in', icon: ShieldCheck, color: 'text-brand' },
-        { role: 'distributor', label: 'Operations', email: 'operations@k7enterprise.in', icon: UserCheck, color: 'text-indigo-600' },
-        { role: 'sales_rep', label: 'Sales Officer', email: 'sales@k7enterprise.in', icon: Store, color: 'text-emerald-600' },
-        { role: 'retailer', label: 'Retailer', email: 'retailer@k7enterprise.in', icon: Store, color: 'text-amber-600' },
-        { role: 'delivery', label: 'Delivery Staff', email: 'delivery@k7enterprise.in', icon: Truck, color: 'text-sky-600' }
-      ]
-    : [];
-
   return (
     <div className="min-h-screen w-full bg-slate-100 flex flex-col justify-center items-center p-4 sm:p-6 lg:p-8">
       {/* Brand Header */}
@@ -155,7 +152,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
           </div>
           <h1 className="text-2xl font-bold text-ink-primary tracking-tight">K7 ENTERPRISES</h1>
           <p className="text-xs font-medium text-ink-secondary">
-            Aachi Masala Authorized Distributor — Thoothukudi, Tamil Nadu
+            FMCG Distribution, Inventory &amp; Accounting Portal
           </p>
         </div>
 
@@ -167,8 +164,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
               type="button"
               onClick={() => {
                 setAuthMode('login');
-                setErrorMessage('');
-                setSuccessMessage('');
+                clearAuthForms();
               }}
               className={`py-2 rounded-md transition-all ${
                 authMode === 'login' ? 'bg-white text-brand shadow-sm' : 'text-ink-secondary hover:text-ink-primary'
@@ -180,8 +176,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
               type="button"
               onClick={() => {
                 setAuthMode('register');
-                setErrorMessage('');
-                setSuccessMessage('');
+                clearAuthForms();
               }}
               className={`py-2 rounded-md transition-all flex items-center justify-center gap-1.5 ${
                 authMode === 'register' ? 'bg-white text-brand shadow-sm' : 'text-ink-secondary hover:text-ink-primary'
@@ -198,7 +193,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
             </h2>
             <p className="text-xs text-ink-secondary mt-0.5">
               {authMode === 'login'
-                ? 'Enter your verified email or username and password to continue.'
+                ? 'Enter your email or username and password to continue.'
                 : 'New accounts require email verification and administrator approval.'}
             </p>
           </div>
@@ -219,7 +214,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
           )}
 
           {authMode === 'login' ? (
-            <form onSubmit={handleLoginSubmit} className="space-y-4 text-xs">
+            <form onSubmit={handleLoginSubmit} autoComplete="off" className="space-y-4 text-xs">
               <div className="space-y-1.5">
                 <label className="block font-semibold text-ink-primary">
                   Email Address or Username *
@@ -229,8 +224,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
                   <input
                     type="text"
                     required
-                    autoComplete="username"
-                    placeholder="e.g. name@k7enterprise.in"
+                    autoComplete="off"
+                    placeholder="Enter your email or username"
                     value={identifier}
                     onChange={e => setIdentifier(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 bg-white border border-divider rounded-md text-xs text-ink-primary focus:outline-none focus:ring-1 focus:ring-brand focus:border-brand"
@@ -244,7 +239,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
                   <button
                     type="button"
                     onClick={() => {
-                      setResetEmail(identifier.includes('@') ? identifier : '');
+                      setResetEmail('');
                       setResetStatus({ type: 'idle' });
                       setIsForgotModalOpen(true);
                     }}
@@ -258,8 +253,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
                   <input
                     type={showPassword ? 'text' : 'password'}
                     required
-                    autoComplete="current-password"
-                    placeholder="••••••••••••"
+                    autoComplete="new-password"
+                    placeholder="Enter your password"
                     value={password}
                     onChange={e => setPassword(e.target.value)}
                     className="w-full pl-9 pr-10 py-2 bg-white border border-divider rounded-md text-xs text-ink-primary focus:outline-none focus:ring-1 focus:ring-brand focus:border-brand font-mono"
@@ -307,7 +302,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
               </button>
             </form>
           ) : (
-            <form onSubmit={handleRegisterSubmit} className="space-y-3.5 text-xs">
+            <form onSubmit={handleRegisterSubmit} autoComplete="off" className="space-y-3.5 text-xs">
               <div className="space-y-1">
                 <label className="block font-semibold text-ink-primary">Full Name *</label>
                 <div className="relative">
@@ -315,7 +310,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
                   <input
                     type="text"
                     required
-                    placeholder="e.g. M. Karthikeyan"
+                    placeholder="Enter your full name"
                     value={fullName}
                     onChange={e => setFullName(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 bg-white border border-divider rounded-md text-xs text-ink-primary focus:outline-none focus:ring-1 focus:ring-brand focus:border-brand"
@@ -331,7 +326,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
                     <input
                       type="text"
                       required
-                      placeholder="karthik_k7"
+                      placeholder="choose_username"
                       value={username}
                       onChange={e => setUsername(e.target.value)}
                       className="w-full pl-9 pr-3 py-2 bg-white border border-divider rounded-md text-xs text-ink-primary focus:outline-none focus:ring-1 focus:ring-brand focus:border-brand"
@@ -360,8 +355,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
                   <input
                     type="email"
                     required
-                    autoComplete="email"
-                    placeholder="you@k7enterprise.in"
+                    autoComplete="off"
+                    placeholder="you@company.com"
                     value={regEmail}
                     onChange={e => setRegEmail(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 bg-white border border-divider rounded-md text-xs text-ink-primary focus:outline-none focus:ring-1 focus:ring-brand focus:border-brand"
@@ -423,42 +418,12 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
                   </>
                 ) : (
                   <>
-                    <span>Register & Send Verification Email</span>
+                    <span>Register &amp; Send Verification Email</span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
               </button>
             </form>
-          )}
-
-          {/* Development-Only Quick Role Selector (Excluded from production builds) */}
-          {import.meta.env.DEV && isDevTestMode && authMode === 'login' && devRolePills.length > 0 && (
-            <div className="pt-4 border-t border-divider space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold text-ink-muted uppercase tracking-wider">
-                  Dev Quick-Fill (Local Dev Only)
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[11px]">
-                {devRolePills.map(item => (
-                  <button
-                    key={item.role}
-                    type="button"
-                    onClick={() => {
-                      setIdentifier(item.email);
-                      setPassword('K7Enterprise@2026');
-                      setErrorMessage('');
-                    }}
-                    className="p-1.5 rounded border border-divider bg-slate-50 hover:bg-slate-100 text-left transition-colors flex items-center gap-1.5 group"
-                  >
-                    <item.icon className={`w-3.5 h-3.5 ${item.color} shrink-0`} />
-                    <span className="font-semibold text-ink-primary truncate group-hover:text-brand">
-                      {item.label}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
           )}
         </div>
 
@@ -466,7 +431,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
         <div className="text-center text-[11px] text-ink-muted space-y-1">
           <p className="flex items-center justify-center gap-1">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 inline" />
-            <span>Protected Session • Email Verification & Role Approval Enforced</span>
+            <span>Protected Session • Email Verification &amp; Role Approval Enforced</span>
           </p>
           <p>K7 Enterprises FMCG Distribution System &copy; 2026. All rights reserved.</p>
         </div>
@@ -480,7 +445,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
         subtitle="Enter your registered business email address to receive password instructions"
         maxWidth="md"
       >
-        <form onSubmit={handleResetPassword} className="space-y-4 text-xs">
+        <form onSubmit={handleResetPassword} autoComplete="off" className="space-y-4 text-xs">
           {resetStatus.type === 'error' && (
             <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
@@ -502,9 +467,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
             <input
               type="email"
               required
+              autoComplete="off"
               value={resetEmail}
               onChange={e => setResetEmail(e.target.value)}
-              placeholder="e.g. yourname@k7enterprise.in"
+              placeholder="you@company.com"
               className="w-full p-2 border border-divider rounded bg-white text-xs"
             />
           </div>

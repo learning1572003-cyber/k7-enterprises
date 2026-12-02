@@ -243,6 +243,17 @@ async function runAuthSecurityTests() {
   assert(notifications.some(n => n.type === 'AUTH_USER_APPROVED'), 'Admin notification generated for approval');
   assert(notifications.some(n => n.type === 'AUTH_DELEGATE_GRANTED'), 'Admin notification generated for delegate appointment');
 
+  // 7. Clean Login Screen & Email Verification Configuration Checks
+  console.log('\n--- 7. Clean Login Screen & Verification Config Checks ---');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const loginViewSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/auth/LoginView.tsx'), 'utf-8');
+  assert(!loginViewSrc.includes('K7Enterprise@2026'), 'LoginView contains zero hardcoded passwords');
+  assert(!loginViewSrc.includes('devRolePills'), 'LoginView contains zero quick-fill role buttons');
+  assert(!loginViewSrc.includes('@k7enterprise.in'), 'LoginView contains zero pre-filled or placeholder demo emails');
+  assert(loginViewSrc.includes('useState(false)'), 'LoginView defaults Keep me signed in (rememberMe) to false');
+  assert(authService.buildVerificationActionCodeSettings() === undefined, 'buildVerificationActionCodeSettings safely returns undefined outside browser');
+
   console.log('\n================================================================');
   console.log(`   SECURITY TEST RESULTS: ${passed} / ${total} TESTS PASSED`);
   console.log('================================================================\n');

@@ -5,8 +5,12 @@ import {
   sendEmailVerification,
   sendPasswordResetEmail,
   updateProfile,
-  reload
+  reload,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence
 } from 'firebase/auth';
+import type { ActionCodeSettings, User as FirebaseUser } from 'firebase/auth';
 import {
   doc,
   getDoc,
@@ -14,10 +18,7 @@ import {
   updateDoc,
   collection,
   onSnapshot,
-  addDoc,
-  query,
-  where,
-  getDocs
+  addDoc
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions, isLiveFirebase } from './firebase';
@@ -25,6 +26,12 @@ import type { AccountAccessState, AccountStatus, UserProfile, UserRole } from '.
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9_.-]{3,30}$/;
+
+function devAuthLog(stage: string, details?: Record<string, unknown>) {
+  if (typeof window !== 'undefined' && import.meta.env && import.meta.env.DEV) {
+    console.info(`[K7 Auth Diagnostic] ${stage}`, details || {});
+  }
+}
 
 export function isLocalDevAuthEnabled(): boolean {
   if (typeof window === 'undefined') {
@@ -228,7 +235,83 @@ export function clearLocalDevCredentialsForTests(): void {
 // FIREBASE AUTH + FIRESTORE USER OPERATIONS
 // =========================================================================
 
-export async function firebaseSignIn(email: string, password: string): Promise<{
+export function buildVerificationActionCodeSettings(): ActionCodeSettings | undefined {
+  if (typeof window === 'undefined' || !window.location?.origin) {
+    return undefined;
+  }
+  return {
+    url: `${window.location.origin}/`,
+    handleCodeInApp: false
+  };
+}
+
+export async function dispatchVerificationEmail(fbUser: FirebaseUser): Promise<{
+  sent: boolean;
+  errorCode?: string;
+  message: string;
+}> {
+  const actionCodeSettings = buildVerificationActionCodeSettings();
+  try {
+    if (actionCodeSettings) {
+      await sendEmailVerification(fbUser, actionCodeSettings);
+    } else {
+      await sendEmailVerification(fbUser);
+    }
+    devAuthLog('verification_email_sent', { uid: fbUser.uid, continueUrl: actionCodeSettings?.url || 'default' });
+    return {
+      sent: true,
+      message: `Verification email sent to ${fbUser.email}. Please check your inbox and spam folder.`
+    };
+  } catch (err: any) {
+    const code = err?.code || 'unknown';
+    devAuthLog('verification_email_error', { uid: fbUser.uid, code });
+
+    // If the current preview/host domain isn't whitelisted in Firebase Authorized Domains yet, retry with Firebase's default handler URL
+    if (code === 'auth/unauthorized-continue-uri' || code === 'auth/invalid-continue-uri') {
+      try {
+        await sendEmailVerification(fbUser);
+        devAuthLog('verification_email_sent_fallback', { uid: fbUser.uid });
+        return {
+          sent: true,
+          message: `Verification email sent to ${fbUser.email}. Please check your inbox and spam folder.`
+        };
+      } catch (fallbackErr: any) {
+        const fbCode = fallbackErr?.code || code;
+        devAuthLog('verification_email_fallback_failed', { uid: fbUser.uid, code: fbCode });
+        return {
+          sent: false,
+          errorCode: fbCode,
+          message: mapVerificationDeliveryError(fbCode, fallbackErr?.message)
+        };
+      }
+    }
+
+    return {
+      sent: false,
+      errorCode: code,
+      message: mapVerificationDeliveryError(code, err?.message)
+    };
+  }
+}
+
+function mapVerificationDeliveryError(code: string, rawMessage?: string): string {
+  if (code === 'auth/too-many-requests') {
+    return 'Too many verification email requests. Please wait a few minutes before requesting another email.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while sending the verification email. Check your internet connection and click Resend Verification Email.';
+  }
+  if (code === 'auth/unauthorized-continue-uri' || code === 'auth/invalid-continue-uri') {
+    return 'Verification redirect domain is not authorized in Firebase Console (Authentication -> Settings -> Authorized domains).';
+  }
+  return rawMessage || 'Could not deliver the verification email. Please use Resend Verification Email to try again.';
+}
+
+export async function firebaseSignIn(
+  email: string,
+  password: string,
+  rememberMe = false
+): Promise<{
   success: boolean;
   uid?: string;
   emailVerified?: boolean;
@@ -239,9 +322,20 @@ export async function firebaseSignIn(email: string, password: string): Promise<{
     return { success: false, message: 'Firebase Authentication is not configured.' };
   }
 
+  const cleanEmail = email.trim().toLowerCase();
+  if (!EMAIL_REGEX.test(cleanEmail)) {
+    return { success: false, message: 'Please sign in using your registered email address.' };
+  }
+
   try {
-    const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+    await setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence);
+    const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
     await reload(cred.user);
+    devAuthLog('firebase_sign_in_ok', {
+      uid: cred.user.uid,
+      emailVerified: cred.user.emailVerified,
+      persistence: rememberMe ? 'local' : 'session'
+    });
 
     let profile: UserProfile | undefined;
     if (db) {
@@ -249,8 +343,12 @@ export async function firebaseSignIn(email: string, password: string): Promise<{
       if (snap.exists()) {
         profile = sanitizeUserProfile({ ...(snap.data() as Partial<UserProfile>), id: cred.user.uid, uid: cred.user.uid });
         if (cred.user.emailVerified && !profile.emailVerified) {
-          await updateDoc(doc(db, 'users', cred.user.uid), { emailVerified: true });
-          profile.emailVerified = true;
+          try {
+            await updateDoc(doc(db, 'users', cred.user.uid), { emailVerified: true });
+            profile.emailVerified = true;
+          } catch (syncErr: any) {
+            devAuthLog('email_verified_sync_warning', { code: syncErr?.code || 'unknown' });
+          }
         }
       }
     }
@@ -263,6 +361,7 @@ export async function firebaseSignIn(email: string, password: string): Promise<{
     };
   } catch (err: any) {
     const code = err?.code || '';
+    devAuthLog('firebase_sign_in_failed', { code });
     if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
       return { success: false, message: 'Invalid email or password.' };
     }
@@ -271,6 +370,9 @@ export async function firebaseSignIn(email: string, password: string): Promise<{
     }
     if (code === 'auth/user-disabled') {
       return { success: false, message: 'This account has been disabled by an administrator.' };
+    }
+    if (code === 'auth/network-request-failed') {
+      return { success: false, message: 'Network error while connecting to Firebase Authentication.' };
     }
     return { success: false, message: err?.message || 'Firebase authentication failed.' };
   }
@@ -284,8 +386,15 @@ export async function firebaseRegisterAccount(params: {
   phone: string;
   businessId: string;
   businessName: string;
-}): Promise<{ success: boolean; profile?: UserProfile; message?: string }> {
+}): Promise<{
+  success: boolean;
+  verificationSent?: boolean;
+  verificationError?: string;
+  profile?: UserProfile;
+  message?: string;
+}> {
   if (!isLiveFirebase || !auth || !db) {
+    devAuthLog('firebase_register_not_configured', { isLiveFirebase, hasAuth: Boolean(auth), hasDb: Boolean(db) });
     return { success: false, message: 'Firebase Authentication and Firestore are not configured.' };
   }
 
@@ -293,17 +402,17 @@ export async function firebaseRegisterAccount(params: {
   const cleanUsername = params.username.trim().toLowerCase();
 
   try {
-    // Check username uniqueness in Firestore
-    const existingUsername = await getDocs(
-      query(collection(db, 'users'), where('username', '==', cleanUsername))
-    );
-    if (!existingUsername.empty) {
-      return { success: false, message: `Username "${cleanUsername}" is already taken.` };
-    }
+    // Keep newly registered unverified accounts in session persistence until verified & approved
+    await setPersistence(auth, browserSessionPersistence);
 
     const cred = await createUserWithEmailAndPassword(auth, cleanEmail, params.password);
-    await updateProfile(cred.user, { displayName: params.fullName.trim() });
-    await sendEmailVerification(cred.user);
+    devAuthLog('firebase_auth_user_created', { uid: cred.user.uid });
+
+    try {
+      await updateProfile(cred.user, { displayName: params.fullName.trim() });
+    } catch (profileErr: any) {
+      devAuthLog('update_profile_warning', { code: profileErr?.code || 'unknown' });
+    }
 
     const now = new Date().toISOString();
     const profile: UserProfile = sanitizeUserProfile({
@@ -325,63 +434,100 @@ export async function firebaseRegisterAccount(params: {
     });
 
     await setDoc(doc(db, 'users', cred.user.uid), profile);
+    devAuthLog('firestore_user_profile_created', { uid: cred.user.uid });
 
-    await addDoc(collection(db, 'auditLogs'), {
-      timestamp: now,
-      userId: cred.user.uid,
-      userName: profile.name,
-      userRole: profile.role,
-      action: 'USER_REGISTERED',
-      module: 'AUTH',
-      entityId: cred.user.uid,
-      entityName: profile.name,
-      details: `Registered with username @${cleanUsername}; email verification sent`,
-      outcome: 'SUCCESS'
-    });
+    // Send verification email with isolated error reporting (never leaves account in broken limbo)
+    const verifyResult = await dispatchVerificationEmail(cred.user);
 
-    await addDoc(collection(db, 'notifications'), {
-      type: 'AUTH_USER_REGISTERED',
-      title: 'New Account Registration',
-      message: `${profile.name} (@${cleanUsername}) registered and is awaiting email verification & approval.`,
-      timestamp: now,
-      isRead: false,
-      severity: 'info',
-      category: 'AUTH',
-      targetRole: 'admin',
-      linkToTab: 'users',
-      relatedEntityId: cred.user.uid
-    });
+    // Auxiliary audit & admin notification writes must not block registration/verification flow
+    try {
+      await Promise.all([
+        addDoc(collection(db, 'auditLogs'), {
+          timestamp: now,
+          userId: cred.user.uid,
+          userName: profile.name,
+          userRole: profile.role,
+          action: 'USER_REGISTERED',
+          module: 'AUTH',
+          entityId: cred.user.uid,
+          entityName: profile.name,
+          details: verifyResult.sent
+            ? `Registered with username @${cleanUsername}; verification email dispatched`
+            : `Registered with username @${cleanUsername}; verification email delivery failed (${verifyResult.errorCode || 'unknown'})`,
+          outcome: verifyResult.sent ? 'SUCCESS' : 'FAILURE'
+        }),
+        addDoc(collection(db, 'notifications'), {
+          type: 'AUTH_USER_REGISTERED',
+          title: 'New Account Registration',
+          message: `${profile.name} (@${cleanUsername}) registered and is awaiting email verification & approval.`,
+          timestamp: now,
+          isRead: false,
+          severity: 'info',
+          category: 'AUTH',
+          targetRole: 'admin',
+          linkToTab: 'users',
+          relatedEntityId: cred.user.uid
+        })
+      ]);
+    } catch (auxErr: any) {
+      devAuthLog('aux_audit_notification_warning', { code: auxErr?.code || 'unknown' });
+    }
 
     return {
       success: true,
+      verificationSent: verifyResult.sent,
+      verificationError: verifyResult.sent ? undefined : verifyResult.message,
       profile,
-      message: `Account created. Verification email sent to ${cleanEmail}.`
+      message: verifyResult.message
     };
   } catch (err: any) {
     const code = err?.code || '';
+    devAuthLog('firebase_register_failed', { code });
     if (code === 'auth/email-already-in-use') {
-      return { success: false, message: 'An account with this email address already exists.' };
+      return {
+        success: false,
+        message: 'An account with this email address already exists. Sign in to check your status or resend your verification email.'
+      };
     }
     if (code === 'auth/weak-password') {
       return { success: false, message: 'Password does not meet security strength requirements.' };
+    }
+    if (code === 'auth/invalid-email') {
+      return { success: false, message: 'Please provide a valid email address.' };
+    }
+    if (code === 'auth/network-request-failed') {
+      return { success: false, message: 'Network error during registration. Please check your connection and try again.' };
     }
     return { success: false, message: err?.message || 'Registration failed.' };
   }
 }
 
-export async function firebaseResendVerification(): Promise<{ success: boolean; message: string }> {
+export async function firebaseResendVerification(): Promise<{ success: boolean; alreadyVerified?: boolean; message: string }> {
   if (!isLiveFirebase || !auth || !auth.currentUser) {
-    return { success: false, message: 'No active Firebase session found to resend verification.' };
+    return { success: false, message: 'No active Firebase session found. Please sign in to resend the verification email.' };
   }
   try {
     await reload(auth.currentUser);
     if (auth.currentUser.emailVerified) {
-      return { success: true, message: 'Your email is already verified.' };
+      if (db) {
+        try {
+          await updateDoc(doc(db, 'users', auth.currentUser.uid), { emailVerified: true });
+        } catch {
+          // Best-effort sync
+        }
+      }
+      return {
+        success: true,
+        alreadyVerified: true,
+        message: 'Your email address is already verified. Refreshing your account status...'
+      };
     }
-    await sendEmailVerification(auth.currentUser);
-    return { success: true, message: `Verification email re-sent to ${auth.currentUser.email}.` };
+    const result = await dispatchVerificationEmail(auth.currentUser);
+    return { success: result.sent, message: result.message };
   } catch (err: any) {
-    return { success: false, message: err?.message || 'Failed to resend verification email.' };
+    const code = err?.code || '';
+    devAuthLog('firebase_resend_failed', { code });
+    return { success: false, message: mapVerificationDeliveryError(code, err?.message) };
   }
 }
 
@@ -396,11 +542,14 @@ export async function firebaseRefreshVerification(): Promise<{
   try {
     await reload(auth.currentUser);
     const verified = auth.currentUser.emailVerified;
+    devAuthLog('firebase_refresh_verification', { uid: auth.currentUser.uid, emailVerified: verified });
     if (verified && db) {
       await updateDoc(doc(db, 'users', auth.currentUser.uid), { emailVerified: true });
     }
     return { success: true, emailVerified: verified };
   } catch (err: any) {
+    const code = err?.code || '';
+    devAuthLog('firebase_refresh_failed', { code });
     return { success: false, emailVerified: false, message: err?.message || 'Could not refresh verification status.' };
   }
 }

@@ -18,39 +18,53 @@ export const AccountStatusView: React.FC = () => {
   const {
     currentUser,
     accessState,
+    verificationNotice,
+    clearVerificationNotice,
     resendVerificationEmail,
     refreshVerificationStatus,
     logout
   } = useAuth();
 
-  const [isProcessing, setIsProcessing] = useState(false);
+  const [isResending, setIsResending] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
+  const displayedFeedback = feedback || verificationNotice;
+
   const handleResend = async () => {
-    setIsProcessing(true);
+    setIsResending(true);
     setFeedback(null);
+    clearVerificationNotice();
     try {
       const res = await resendVerificationEmail();
       setFeedback({ type: res.success ? 'success' : 'error', message: res.message });
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'Failed to resend verification email.' });
     } finally {
-      setIsProcessing(false);
+      setIsResending(false);
     }
   };
 
   const handleRefresh = async () => {
-    setIsProcessing(true);
+    setIsRefreshing(true);
     setFeedback(null);
+    clearVerificationNotice();
     try {
       const res = await refreshVerificationStatus();
       if (!res.success) {
         setFeedback({ type: 'error', message: res.message || 'Could not check verification status.' });
       } else if (accessState === 'BLOCKED_UNVERIFIED' && !res.verified) {
-        setFeedback({ type: 'error', message: 'Email is not verified yet. Please click the verification link in your inbox.' });
+        setFeedback({
+          type: 'error',
+          message: 'Email is not verified yet. Please open the link in your inbox (or spam folder), then refresh again.'
+        });
       } else {
-        setFeedback({ type: 'success', message: 'Status refreshed.' });
+        setFeedback({ type: 'success', message: 'Verification and account status refreshed.' });
       }
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'Could not refresh status.' });
     } finally {
-      setIsProcessing(false);
+      setIsRefreshing(false);
     }
   };
 
@@ -144,20 +158,20 @@ export const AccountStatusView: React.FC = () => {
             </div>
           </div>
 
-          {feedback && (
+          {displayedFeedback && (
             <div
               className={`p-3 rounded-lg text-xs flex items-start gap-2 text-left border ${
-                feedback.type === 'success'
+                displayedFeedback.type === 'success'
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                   : 'bg-rose-50 border-rose-200 text-rose-800'
               }`}
             >
-              {feedback.type === 'success' ? (
+              {displayedFeedback.type === 'success' ? (
                 <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
               ) : (
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
               )}
-              <span>{feedback.message}</span>
+              <span>{displayedFeedback.message}</span>
             </div>
           )}
 
@@ -167,11 +181,12 @@ export const AccountStatusView: React.FC = () => {
                 variant="primary"
                 size="sm"
                 icon={Send}
-                isLoading={isProcessing}
+                isLoading={isResending}
+                disabled={isResending || isRefreshing}
                 onClick={handleResend}
                 className="w-full"
               >
-                Resend Verification Email
+                {isResending ? 'Sending Verification Email...' : 'Resend Verification Email'}
               </Button>
             )}
 
@@ -180,11 +195,12 @@ export const AccountStatusView: React.FC = () => {
                 variant="secondary"
                 size="sm"
                 icon={RefreshCw}
-                isLoading={isProcessing}
+                isLoading={isRefreshing}
+                disabled={isResending || isRefreshing}
                 onClick={handleRefresh}
                 className="w-full"
               >
-                Refresh Account Status
+                {isRefreshing ? 'Checking Status...' : 'Refresh Account Status'}
               </Button>
             )}
 

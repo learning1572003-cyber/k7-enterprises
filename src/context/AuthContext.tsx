@@ -39,9 +39,11 @@ interface AuthContextType {
   isAuthenticated: boolean;
   isLoading: boolean;
   accessState: AccountAccessState;
+  verificationNotice: { type: 'success' | 'error'; message: string } | null;
+  clearVerificationNotice: () => void;
   login: (identifier: string, password: string, rememberMe?: boolean) => Promise<{ success: boolean; message?: string }>;
-  register: (payload: RegisterPayload) => Promise<{ success: boolean; message?: string }>;
-  resendVerificationEmail: () => Promise<{ success: boolean; message: string }>;
+  register: (payload: RegisterPayload) => Promise<{ success: boolean; verificationSent?: boolean; message?: string }>;
+  resendVerificationEmail: () => Promise<{ success: boolean; alreadyVerified?: boolean; message: string }>;
   refreshVerificationStatus: () => Promise<{ success: boolean; verified: boolean; message?: string }>;
   logout: () => Promise<void>;
   forgotPassword: (email: string) => Promise<{ success: boolean; message?: string }>;
@@ -79,31 +81,13 @@ const GUEST_USER: UserProfile = {
   createdAt: new Date(0).toISOString()
 };
 
-function readStoredSessionUserId(): string | null {
-  try {
-    const raw = sessionStorage.getItem(K_SESSION_KEY) || localStorage.getItem(K_SESSION_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return typeof parsed?.userId === 'string' ? parsed.userId : null;
-  } catch {
-    return null;
-  }
-}
-
-function persistSession(user: UserProfile, rememberMe: boolean) {
-  const payload = JSON.stringify({ userId: user.id, email: user.email });
-  if (rememberMe) {
-    localStorage.setItem(K_SESSION_KEY, payload);
-    sessionStorage.removeItem(K_SESSION_KEY);
-  } else {
-    sessionStorage.setItem(K_SESSION_KEY, payload);
-    localStorage.removeItem(K_SESSION_KEY);
-  }
-}
-
 function clearPersistedSession() {
-  localStorage.removeItem(K_SESSION_KEY);
-  sessionStorage.removeItem(K_SESSION_KEY);
+  try {
+    localStorage.removeItem(K_SESSION_KEY);
+    sessionStorage.removeItem(K_SESSION_KEY);
+  } catch {
+    // Ignore storage access error
+  }
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -112,17 +96,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isDevTestMode = Boolean(import.meta.env.DEV);
 
   const [users, setUsers] = useState<UserProfile[]>(() => dataService.getUsers());
+  // Never auto-restore dev/demo accounts on startup; only live Firebase Auth restores legitimate sessions
   const [currentUserId, setCurrentUserId] = useState<string | null>(() => {
-    if (isLiveFirebase) return null;
-    return readStoredSessionUserId();
+    if (!isLiveFirebase) {
+      clearPersistedSession();
+    }
+    return null;
   });
   const [firebaseProfile, setFirebaseProfile] = useState<UserProfile | null>(null);
   const [firebaseEmailVerified, setFirebaseEmailVerified] = useState<boolean | undefined>(undefined);
+  const [verificationNotice, setVerificationNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    if (isLiveFirebase) return false;
-    return !!readStoredSessionUserId();
-  });
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
 
   const [isLoading, setIsLoading] = useState<boolean>(() => isLiveFirebase);
 
@@ -205,7 +190,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const login = async (
     identifier: string,
     password: string,
-    rememberMe = true
+    rememberMe = false
   ): Promise<{ success: boolean; message?: string }> => {
     const cleanIdentifier = identifier.trim().toLowerCase();
 
@@ -215,7 +200,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // Live Firebase Authentication — NEVER falls back to local auth on failure
     if (isLiveFirebase && auth) {
-      const fbResult = await firebaseSignIn(cleanIdentifier, password);
+      const fbResult = await firebaseSignIn(cleanIdentifier, password, rememberMe);
       if (!fbResult.success || !fbResult.uid) {
         return { success: false, message: fbResult.message || 'Invalid email or password.' };
       }
@@ -231,6 +216,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setFirebaseProfile(fbResult.profile);
       setCurrentUserId(fbResult.uid);
       setIsAuthenticated(true);
+      setVerificationNotice(null);
 
       if (evaluateAccountAccess(fbResult.profile, fbResult.emailVerified) === 'ALLOWED') {
         dataService.recordAuthLogin(fbResult.profile);
@@ -277,19 +263,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const targetAccess = evaluateAccountAccess(targetUser);
     setCurrentUserId(targetUser.id);
     setIsAuthenticated(true);
+    setVerificationNotice(null);
+    clearPersistedSession();
 
     if (targetAccess === 'ALLOWED') {
       dataService.recordAuthLogin(targetUser);
-      persistSession(targetUser, rememberMe);
-    } else {
-      // Blocked users (unverified/pending/rejected/suspended) stay on status view without persisted business session
-      clearPersistedSession();
     }
 
     return { success: true };
   };
 
-  const register = async (payload: RegisterPayload): Promise<{ success: boolean; message?: string }> => {
+  const register = async (
+    payload: RegisterPayload
+  ): Promise<{ success: boolean; verificationSent?: boolean; message?: string }> => {
     const validation = validateRegistrationInput(payload);
     if (!validation.valid) {
       return { success: false, message: validation.message };
@@ -312,7 +298,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setFirebaseEmailVerified(false);
       setCurrentUserId(res.profile.id);
       setIsAuthenticated(true);
-      return { success: true, message: res.message };
+      setVerificationNotice({
+        type: res.verificationSent ? 'success' : 'error',
+        message: res.message || 'Account created. Please verify your email.'
+      });
+      return { success: true, verificationSent: res.verificationSent, message: res.message };
     }
 
     if (!isLocalDevAuthEnabled()) {
@@ -338,16 +328,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCurrentUserId(regResult.user.id);
     setIsAuthenticated(true);
     clearPersistedSession();
+    setVerificationNotice({
+      type: 'success',
+      message: `Account registered for ${regResult.user.email}. Verification email simulated in local dev mode.`
+    });
 
     return {
       success: true,
+      verificationSent: true,
       message: `Account registered for ${regResult.user.email}. Please verify your email address before administrator approval.`
     };
   };
 
-  const resendVerificationEmail = async (): Promise<{ success: boolean; message: string }> => {
+  const resendVerificationEmail = async (): Promise<{ success: boolean; alreadyVerified?: boolean; message: string }> => {
     if (isLiveFirebase && auth) {
-      return firebaseResendVerification();
+      const res = await firebaseResendVerification();
+      if (res.alreadyVerified) {
+        setFirebaseEmailVerified(true);
+        if (firebaseProfile && !firebaseProfile.emailVerified) {
+          setFirebaseProfile({ ...firebaseProfile, emailVerified: true });
+        }
+      }
+      return res;
     }
     if (!isAuthenticated || currentUser.id === 'usr_guest') {
       return { success: false, message: 'No active session found.' };
@@ -399,6 +401,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     clearPersistedSession();
     setFirebaseProfile(null);
     setFirebaseEmailVerified(undefined);
+    setVerificationNotice(null);
     setIsAuthenticated(false);
     setCurrentUserId(null);
   }, [currentUser]);
@@ -434,7 +437,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (targetUser) {
       setCurrentUserId(targetUser.id);
       setIsAuthenticated(true);
-      persistSession(targetUser, true);
+      clearPersistedSession();
     }
   };
 
@@ -490,6 +493,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     isAuthenticated,
     isLoading,
     accessState,
+    verificationNotice,
+    clearVerificationNotice: () => setVerificationNotice(null),
     login,
     register,
     resendVerificationEmail,
