@@ -41,8 +41,36 @@ export function isLocalDevAuthEnabled(): boolean {
 }
 
 /**
+ * Recursively omit properties whose value is `undefined` (and `undefined` array
+ * elements) so Firestore writes never fail on unsupported `undefined` values,
+ * while preserving explicit `null`, `false`, `0`, and empty strings.
+ */
+export function stripUndefinedDeep<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+
+  if (value instanceof Date) {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value
+      .filter(item => item !== undefined)
+      .map(item => stripUndefinedDeep(item)) as unknown as T;
+  }
+
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (val === undefined) continue;
+    cleaned[key] = stripUndefinedDeep(val);
+  }
+  return cleaned as T;
+}
+
+/**
  * Normalize UserProfile fields and strip any accidental password properties
- * so credentials are never persisted to Firestore or localStorage.
+ * or `undefined` values so credentials are never persisted and Firestore writes succeed.
  */
 export function sanitizeUserProfile(raw: Partial<UserProfile> & { password?: unknown; passwordHash?: unknown }): UserProfile {
   const { password: _p, passwordHash: _ph, ...clean } = raw as any;
@@ -50,7 +78,7 @@ export function sanitizeUserProfile(raw: Partial<UserProfile> & { password?: unk
     clean.status ||
     (clean.isActive === false ? 'SUSPENDED' : 'ACTIVE');
 
-  return {
+  return stripUndefinedDeep({
     id: clean.id || clean.uid || `usr_${Date.now()}`,
     uid: clean.uid || clean.id,
     name: clean.name || 'Unnamed User',
@@ -84,7 +112,45 @@ export function sanitizeUserProfile(raw: Partial<UserProfile> & { password?: unk
     isActive: status === 'ACTIVE' && clean.isActive !== false,
     createdAt: clean.createdAt || new Date().toISOString(),
     lastLoginAt: clean.lastLoginAt
-  };
+  } as UserProfile);
+}
+
+/**
+ * Build a strictly unprivileged PENDING retailer profile for self-registration
+ * and orphaned-Auth-account profile recovery.
+ */
+export function buildPendingRegistrationProfile(params: {
+  uid: string;
+  fullName: string;
+  username?: string;
+  email: string;
+  phone?: string;
+  businessId?: string;
+  businessName?: string;
+  emailVerified?: boolean;
+  createdAt?: string;
+}): UserProfile {
+  const cleanEmail = params.email.trim().toLowerCase();
+  const cleanUsername = params.username?.trim().toLowerCase();
+  const displayName = params.fullName.trim() || cleanEmail.split('@')[0] || 'Pending User';
+
+  return sanitizeUserProfile({
+    id: params.uid,
+    uid: params.uid,
+    name: displayName,
+    username: cleanUsername || undefined,
+    email: cleanEmail,
+    phone: (params.phone || '').trim(),
+    role: 'retailer',
+    status: 'PENDING',
+    emailVerified: Boolean(params.emailVerified),
+    isMainAdmin: false,
+    isDelegate: false,
+    businessId: params.businessId || 'biz_default',
+    businessName: params.businessName || 'K7 Enterprises',
+    isActive: false,
+    createdAt: params.createdAt || new Date().toISOString()
+  });
 }
 
 export function evaluateAccountAccess(
@@ -350,6 +416,13 @@ export async function firebaseSignIn(
             devAuthLog('email_verified_sync_warning', { code: syncErr?.code || 'unknown' });
           }
         }
+      } else {
+        // Recover missing Firestore profile for previously created Firebase Auth accounts
+        // strictly as an unprivileged PENDING retailer (never grants admin/delegate privileges).
+        profile = await recoverMissingFirestoreProfile({
+          fbUser: cred.user,
+          email: cleanEmail
+        });
       }
     }
 
@@ -365,6 +438,9 @@ export async function firebaseSignIn(
     if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
       return { success: false, message: 'Invalid email or password.' };
     }
+    if (code === 'auth/configuration-not-found' || code === 'auth/operation-not-allowed') {
+      return { success: false, message: 'Firebase Email/Password authentication is not configured for this project.' };
+    }
     if (code === 'auth/too-many-requests') {
       return { success: false, message: 'Too many failed login attempts. Please try again later or reset your password.' };
     }
@@ -376,6 +452,67 @@ export async function firebaseSignIn(
     }
     return { success: false, message: err?.message || 'Firebase authentication failed.' };
   }
+}
+
+async function recoverMissingFirestoreProfile(params: {
+  fbUser: FirebaseUser;
+  email: string;
+  fullName?: string;
+  username?: string;
+  phone?: string;
+  businessId?: string;
+  businessName?: string;
+}): Promise<UserProfile> {
+  const now = new Date().toISOString();
+  const profile = buildPendingRegistrationProfile({
+    uid: params.fbUser.uid,
+    fullName: params.fullName || params.fbUser.displayName || '',
+    username: params.username,
+    email: params.fbUser.email || params.email,
+    phone: params.phone,
+    businessId: params.businessId,
+    businessName: params.businessName,
+    emailVerified: params.fbUser.emailVerified,
+    createdAt: now
+  });
+
+  if (!db) return profile;
+
+  await setDoc(doc(db, 'users', params.fbUser.uid), profile);
+  devAuthLog('firestore_user_profile_recovered', { uid: params.fbUser.uid });
+
+  try {
+    await Promise.all([
+      addDoc(collection(db, 'auditLogs'), {
+        timestamp: now,
+        userId: params.fbUser.uid,
+        userName: profile.name,
+        userRole: profile.role,
+        action: 'USER_PROFILE_RECOVERED',
+        module: 'AUTH',
+        entityId: params.fbUser.uid,
+        entityName: profile.name,
+        details: 'Recovered missing Firestore profile with default PENDING retailer status',
+        outcome: 'SUCCESS'
+      }),
+      addDoc(collection(db, 'notifications'), {
+        type: 'AUTH_USER_REGISTERED',
+        title: 'Account Profile Recovered (Pending Approval)',
+        message: `${profile.name} (${profile.email}) completed profile initialization and is awaiting approval.`,
+        timestamp: now,
+        isRead: false,
+        severity: 'info',
+        category: 'AUTH',
+        targetRole: 'admin',
+        linkToTab: 'users',
+        relatedEntityId: params.fbUser.uid
+      })
+    ]);
+  } catch (auxErr: any) {
+    devAuthLog('aux_recovery_audit_warning', { code: auxErr?.code || 'unknown' });
+  }
+
+  return profile;
 }
 
 export async function firebaseRegisterAccount(params: {
@@ -415,21 +552,15 @@ export async function firebaseRegisterAccount(params: {
     }
 
     const now = new Date().toISOString();
-    const profile: UserProfile = sanitizeUserProfile({
-      id: cred.user.uid,
+    const profile: UserProfile = buildPendingRegistrationProfile({
       uid: cred.user.uid,
-      name: params.fullName.trim(),
+      fullName: params.fullName,
       username: cleanUsername,
       email: cleanEmail,
-      phone: params.phone.trim(),
-      role: 'retailer',
-      status: 'PENDING',
+      phone: params.phone,
+      businessId: params.businessId,
+      businessName: params.businessName,
       emailVerified: false,
-      isMainAdmin: false,
-      isDelegate: false,
-      businessId: params.businessId || 'biz_default',
-      businessName: params.businessName || 'K7 Enterprises',
-      isActive: false,
       createdAt: now
     });
 
@@ -484,10 +615,51 @@ export async function firebaseRegisterAccount(params: {
     const code = err?.code || '';
     devAuthLog('firebase_register_failed', { code });
     if (code === 'auth/email-already-in-use') {
+      // Check whether this is an orphaned Auth account missing its Firestore profile
+      try {
+        await setPersistence(auth, browserSessionPersistence);
+        const existingCred = await signInWithEmailAndPassword(auth, cleanEmail, params.password);
+        await reload(existingCred.user);
+        const existingSnap = await getDoc(doc(db, 'users', existingCred.user.uid));
+        if (!existingSnap.exists()) {
+          if (params.fullName.trim() && !existingCred.user.displayName) {
+            try {
+              await updateProfile(existingCred.user, { displayName: params.fullName.trim() });
+            } catch {
+              // Best-effort profile update
+            }
+          }
+          const recoveredProfile = await recoverMissingFirestoreProfile({
+            fbUser: existingCred.user,
+            email: cleanEmail,
+            fullName: params.fullName,
+            username: cleanUsername,
+            phone: params.phone,
+            businessId: params.businessId,
+            businessName: params.businessName
+          });
+          const verifyResult = existingCred.user.emailVerified
+            ? { sent: true, message: 'Profile recovered. Email is already verified and awaiting administrator approval.' }
+            : await dispatchVerificationEmail(existingCred.user);
+
+          return {
+            success: true,
+            verificationSent: verifyResult.sent,
+            verificationError: verifyResult.sent ? undefined : verifyResult.message,
+            profile: recoveredProfile,
+            message: verifyResult.message
+          };
+        }
+      } catch {
+        // Fall through to standard duplicate-account message (never leak account state or bypass password)
+      }
       return {
         success: false,
         message: 'An account with this email address already exists. Sign in to check your status or resend your verification email.'
       };
+    }
+    if (code === 'auth/configuration-not-found' || code === 'auth/operation-not-allowed') {
+      return { success: false, message: 'Firebase Email/Password authentication is not configured for this project.' };
     }
     if (code === 'auth/weak-password') {
       return { success: false, message: 'Password does not meet security strength requirements.' };

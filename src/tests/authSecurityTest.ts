@@ -260,6 +260,61 @@ async function runAuthSecurityTests() {
   assert(firebaseConfig.authDomain === 'k7-enterprise.firebaseapp.com', 'Firebase config targets k7-enterprise Auth domain');
   assert(!isLiveFirebase, 'Headless Node test runner stays in offline test mode without explicit Node VITE_FIREBASE_API_KEY');
 
+  // 8. Firestore Undefined Field Hygiene & Missing Profile Recovery Checks
+  console.log('\n--- 8. Firestore Undefined Field Hygiene & Profile Recovery ---');
+  const rawPendingProfile = authService.buildPendingRegistrationProfile({
+    uid: 'uid_reg_01',
+    fullName: 'Fresh Retailer',
+    username: 'fresh_retailer',
+    email: 'fresh.retailer@example.com',
+    phone: '9876500001',
+    businessId: 'biz_default',
+    businessName: 'K7 Enterprises'
+  });
+
+  const hasAnyUndefinedDeep = (val: unknown): boolean => {
+    if (val === undefined) return true;
+    if (val === null || typeof val !== 'object') return false;
+    if (Array.isArray(val)) return val.some(item => hasAnyUndefinedDeep(item));
+    return Object.values(val as Record<string, unknown>).some(v => hasAnyUndefinedDeep(v));
+  };
+
+  assert(!hasAnyUndefinedDeep(rawPendingProfile), 'Pending registration Firestore payload contains zero undefined values');
+  assert(!('delegatedBy' in rawPendingProfile) && !('approvedBy' in rawPendingProfile), 'Optional undefined fields (delegatedBy, approvedBy) are omitted from payload');
+  assert(rawPendingProfile.role === 'retailer' && rawPendingProfile.status === 'PENDING', 'New registration profile retains retailer role and PENDING approval status');
+  assert(rawPendingProfile.isMainAdmin === false && rawPendingProfile.isDelegate === false && rawPendingProfile.isActive === false, 'New registration profile cannot self-assign admin/delegate or active status');
+  assert(
+    Boolean(rawPendingProfile.id && rawPendingProfile.uid && rawPendingProfile.name && rawPendingProfile.email && rawPendingProfile.createdAt),
+    'Valid registration profile preserves all required fields'
+  );
+
+  const nestedSample = authService.stripUndefinedDeep({
+    a: 1,
+    b: undefined,
+    explicitNull: null,
+    nested: { keep: 'ok', drop: undefined, innerNull: null },
+    list: [1, undefined, { x: 'y', z: undefined }]
+  });
+  assert(!('b' in nestedSample) && !('drop' in nestedSample.nested), 'stripUndefinedDeep removes top-level and nested undefined fields');
+  assert(nestedSample.explicitNull === null && nestedSample.nested.innerNull === null, 'stripUndefinedDeep preserves explicit null values');
+  assert(Array.isArray(nestedSample.list) && nestedSample.list.length === 2 && !hasAnyUndefinedDeep(nestedSample), 'stripUndefinedDeep filters undefined array items and nested object fields');
+
+  const recoveredProfile = authService.buildPendingRegistrationProfile({
+    uid: 'uid_orphan_01',
+    fullName: '',
+    email: 'orphan.user@example.com',
+    emailVerified: false
+  });
+  assert(
+    recoveredProfile.role === 'retailer' &&
+      recoveredProfile.status === 'PENDING' &&
+      !recoveredProfile.isMainAdmin &&
+      !recoveredProfile.isDelegate &&
+      !recoveredProfile.isActive &&
+      !hasAnyUndefinedDeep(recoveredProfile),
+    'Recovered orphaned Auth profile preserves PENDING retailer defaults and has zero undefined values'
+  );
+
   console.log('\n================================================================');
   console.log(`   SECURITY TEST RESULTS: ${passed} / ${total} TESTS PASSED`);
   console.log('================================================================\n');
