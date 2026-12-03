@@ -6,13 +6,17 @@ import {
   canApproveUsers,
   canManageDelegates,
   evaluateAccountAccess,
+  firebaseApproveUser,
+  firebaseDeleteUserAccount,
   firebaseRefreshVerification,
   firebaseRegisterAccount,
+  firebaseRejectUser,
   firebaseResendVerification,
   firebaseResetPassword,
+  firebaseSetDelegateStatus,
   firebaseSignIn,
   firebaseSignOut,
-  invokeAdminAccountAction,
+  firebaseSuspendOrReactivateUser,
   isLocalDevAuthEnabled,
   isMainAdminUser,
   registerLocalDevCredential,
@@ -50,7 +54,9 @@ interface AuthContextType {
   switchRole: (role: UserRole) => void;
   approveUser: (userId: string, role: UserRole) => Promise<{ success: boolean; message?: string }>;
   rejectUser: (userId: string, reason: string) => Promise<{ success: boolean; message?: string }>;
+  toggleUserActive: (userId: string, nextActive: boolean) => Promise<{ success: boolean; message?: string }>;
   setDelegateStatus: (userId: string, isDelegate: boolean) => Promise<{ success: boolean; message?: string }>;
+  deleteUser: (userId: string) => Promise<{ success: boolean; message?: string }>;
   allUsers: UserProfile[];
   updateCurrentUserProfile: (data: Partial<UserProfile>) => { success: boolean; message?: string };
   isAdmin: boolean;
@@ -443,7 +449,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const approveUser = async (userId: string, role: UserRole): Promise<{ success: boolean; message?: string }> => {
     if (isLiveFirebase) {
-      return invokeAdminAccountAction('approveUserAccount', { targetUserId: userId, assignedRole: role });
+      return firebaseApproveUser(userId, role, currentUser);
     }
     const res = dataService.approveUserAccount(userId, role, currentUser);
     return { success: res.success, message: res.message };
@@ -451,18 +457,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const rejectUser = async (userId: string, reason: string): Promise<{ success: boolean; message?: string }> => {
     if (isLiveFirebase) {
-      return invokeAdminAccountAction('rejectUserAccount', { targetUserId: userId, reason });
+      return firebaseRejectUser(userId, reason, currentUser);
     }
     const res = dataService.rejectUserAccount(userId, reason, currentUser);
     return { success: res.success, message: res.message };
   };
 
+  const toggleUserActive = async (userId: string, nextActive: boolean): Promise<{ success: boolean; message?: string }> => {
+    if (isLiveFirebase) {
+      return firebaseSuspendOrReactivateUser(userId, !nextActive, currentUser);
+    }
+    const target = dataService.getUsers().find(u => u.id === userId);
+    if (!target) {
+      return { success: false, message: 'Target user not found.' };
+    }
+    const res = dataService.saveUser(
+      { ...target, isActive: nextActive, status: nextActive ? 'ACTIVE' : 'SUSPENDED' },
+      currentUser
+    );
+    return { success: res.success, message: res.message };
+  };
+
   const setDelegateStatus = async (userId: string, isDelegate: boolean): Promise<{ success: boolean; message?: string }> => {
     if (isLiveFirebase) {
-      return invokeAdminAccountAction('setDelegateStatus', { targetUserId: userId, isDelegate });
+      return firebaseSetDelegateStatus(userId, isDelegate, currentUser);
     }
     const res = dataService.setUserDelegateStatus(userId, isDelegate, currentUser);
     return { success: res.success, message: res.message };
+  };
+
+  const deleteUser = async (userId: string): Promise<{ success: boolean; message?: string }> => {
+    if (isLiveFirebase) {
+      return firebaseDeleteUserAccount(userId, currentUser);
+    }
+    return dataService.deleteUserAccount(userId, currentUser);
   };
 
   const updateCurrentUserProfile = (data: Partial<UserProfile>): { success: boolean; message?: string } => {
@@ -504,7 +532,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     switchRole,
     approveUser,
     rejectUser,
+    toggleUserActive,
     setDelegateStatus,
+    deleteUser,
     allUsers: users,
     updateCurrentUserProfile,
     isAdmin,

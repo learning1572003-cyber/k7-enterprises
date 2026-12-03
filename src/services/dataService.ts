@@ -582,6 +582,59 @@ class EnterpriseDataService {
     return { success: true, user: rejected };
   }
 
+  public deleteUserAccount(
+    targetUserId: string,
+    actor: UserProfile
+  ): { success: boolean; message?: string } {
+    if (!canApproveUsers(actor)) {
+      this.logAudit(actor, 'DENIED_DELETE_USER', 'AUTH', targetUserId, targetUserId, 'Unauthorized account deletion attempt', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator or an authorized delegate can delete accounts.' };
+    }
+    if (targetUserId === actor.id) {
+      this.logAudit(actor, 'DENIED_SELF_DELETE', 'AUTH', targetUserId, actor.name, 'Blocked self-deletion attempt', 'DENIED');
+      return { success: false, message: 'Users cannot delete their own account.' };
+    }
+
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === targetUserId);
+    if (idx < 0) return { success: false, message: 'Target user not found.' };
+
+    const target = users[idx];
+    if (target.isMainAdmin) {
+      this.logAudit(actor, 'DENIED_MAIN_ADMIN_DELETE', 'AUTH', target.id, target.name, 'Blocked attempt to delete Main Administrator', 'DENIED');
+      return { success: false, message: 'The Main Administrator account cannot be deleted.' };
+    }
+    if (!isMainAdminUser(actor) && (target.role === 'admin' || target.isDelegate)) {
+      this.logAudit(actor, 'DENIED_ADMIN_DELETE', 'AUTH', target.id, target.name, 'Delegate attempted to delete administrator or delegate account', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator can delete administrator or delegate accounts.' };
+    }
+
+    const remaining = users.filter(u => u.id !== targetUserId);
+    this.setItem(this.K_USERS, remaining);
+
+    this.logAudit(
+      actor,
+      'DELETE_USER',
+      'AUTH',
+      target.id,
+      target.name,
+      `Deleted user account ${target.name} (${target.email})`
+    );
+
+    this.addNotification({
+      type: 'AUTH_USER_DELETED',
+      title: 'User Account Deleted',
+      message: `${target.name} (${target.email}) was deleted by ${actor.name}.`,
+      severity: 'warning',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: target.id
+    });
+
+    return { success: true, message: `Deleted account ${target.name}.` };
+  }
+
   public setUserDelegateStatus(
     targetUserId: string,
     isDelegate: boolean,

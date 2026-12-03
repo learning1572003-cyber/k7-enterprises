@@ -315,6 +315,74 @@ async function runAuthSecurityTests() {
     'Recovered orphaned Auth profile preserves PENDING retailer defaults and has zero undefined values'
   );
 
+  // 9. User Management Approve & Delete Governance Tests
+  console.log('\n--- 9. User Management Approve & Delete Governance ---');
+  // Ensure opsUser is an active Authorized Delegate for governance tests
+  dataService.setUserDelegateStatus(opsUser.id, true, mainAdmin);
+  const activeDelegate = dataService.getUsers().find(u => u.id === opsUser.id)!;
+
+  const pendingSales = authService.buildPendingRegistrationProfile({
+    uid: 'usr_pending_sales_gov',
+    fullName: 'Pending Sales Applicant',
+    username: 'pending_sales_gov',
+    email: 'pending.sales.gov@example.com',
+    phone: '9876500009',
+    emailVerified: true
+  });
+  pendingSales.role = 'sales_rep';
+  dataService.saveUser(pendingSales, mainAdmin);
+
+  // Delegate approves verified pending sales applicant preserving assigned role
+  const delegateApproveSales = dataService.approveUserAccount(pendingSales.id, pendingSales.role, activeDelegate);
+  assert(
+    delegateApproveSales.success &&
+      delegateApproveSales.user?.status === 'ACTIVE' &&
+      delegateApproveSales.user?.isActive === true &&
+      delegateApproveSales.user?.role === 'sales_rep',
+    'Authorized delegate approval activates PENDING account to ACTIVE while preserving assigned role'
+  );
+
+  // Self-approval & self-deletion are strictly blocked
+  const selfApprove = dataService.approveUserAccount(mainAdmin.id, 'admin', mainAdmin);
+  assert(!selfApprove.success, 'Users cannot approve their own account');
+  const selfDelete = dataService.deleteUserAccount(mainAdmin.id, mainAdmin);
+  assert(!selfDelete.success, 'Users cannot delete their own account');
+
+  // Delegate cannot delete Main Administrator or other admin/delegate accounts
+  const delegateDeleteMainAdmin = dataService.deleteUserAccount(mainAdmin.id, activeDelegate);
+  assert(!delegateDeleteMainAdmin.success, 'Delegates cannot delete the Main Administrator account');
+
+  const delegateDeleteAdmin = dataService.deleteUserAccount(activeDelegate.id, activeDelegate);
+  assert(!delegateDeleteAdmin.success, 'Delegates cannot delete themselves or admin accounts');
+
+  // Non-privileged role cannot delete accounts
+  const salesDeleteAttempt = dataService.deleteUserAccount(pendingSales.id, salesUser);
+  assert(!salesDeleteAttempt.success, 'Non-privileged roles cannot delete accounts');
+
+  // Main Admin / Delegate can delete eligible non-admin account and record audit log
+  const deleteEligibleRes = dataService.deleteUserAccount(pendingSales.id, activeDelegate);
+  assert(
+    deleteEligibleRes.success && !dataService.getUsers().some(u => u.id === pendingSales.id),
+    'Authorized delete removes target user profile'
+  );
+  assert(
+    dataService.getAuditLogs().some(a => a.action === 'DELETE_USER' && a.entityId === pendingSales.id && a.outcome === 'SUCCESS'),
+    'Account deletion is recorded in auditLogs'
+  );
+
+  const userMgmtSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/admin/UserManagement.tsx'), 'utf-8');
+  const functionsSrc = fs.readFileSync(path.resolve(process.cwd(), 'functions/src/index.ts'), 'utf-8');
+  assert(
+    userMgmtSrc.includes('handleApprovePending') &&
+      userMgmtSrc.includes('Confirm Account Deletion') &&
+      userMgmtSrc.includes('!isSelf && !user.isMainAdmin && user.status === \'PENDING\''),
+    'UserManagement renders visible Approve and Delete actions with confirmation and self/main-admin guards'
+  );
+  assert(
+    functionsSrc.includes('export const deleteUserAccount = onCall'),
+    'Cloud Functions exports deleteUserAccount for live Firebase Auth & Firestore removal'
+  );
+
   console.log('\n================================================================');
   console.log(`   SECURITY TEST RESULTS: ${passed} / ${total} TESTS PASSED`);
   console.log('================================================================\n');
