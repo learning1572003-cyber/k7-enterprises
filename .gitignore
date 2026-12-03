@@ -12,6 +12,12 @@ dist
 dist-ssr
 *.local
 
+# Environment & Firebase CLI files
+.env
+.env.*
+!.env.example
+.firebase/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
