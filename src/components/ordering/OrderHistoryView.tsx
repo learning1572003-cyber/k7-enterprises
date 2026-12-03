@@ -18,39 +18,36 @@ interface OrderHistoryViewProps {
 }
 
 export const OrderHistoryView: React.FC<OrderHistoryViewProps> = ({ onReorder, selectedOrderId }) => {
-  const { currentUser, isRetailer } = useAuth();
+  const { currentUser, isRetailer, isSalesRep, isAdmin, isOperations } = useAuth();
   const { settings } = useBusiness();
   const [orders, setOrders] = useState<SalesOrder[]>(dataService.getOrders());
+  const [retailers, setRetailers] = useState(() => dataService.getRetailers());
   const [activeOrder, setActiveOrder] = useState<SalesOrder | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
-    const unsub = dataService.subscribe('k7_orders', () => {
+    const unsub = dataService.subscribe('*', () => {
       const all = dataService.getOrders();
       setOrders(all);
-      if (activeOrder) {
-        const found = all.find(o => o.id === activeOrder.id);
-        if (found) setActiveOrder(found);
-      }
+      setRetailers(dataService.getRetailers());
+      setActiveOrder(prev => (prev ? all.find(o => o.id === prev.id) || null : null));
     });
     return () => unsub();
-  }, [activeOrder]);
+  }, []);
 
-  useEffect(() => {
-    if (selectedOrderId) {
-      const found = orders.find(o => o.id === selectedOrderId);
-      if (found) setActiveOrder(found);
-    } else if (orders.length > 0 && !activeOrder) {
-      setActiveOrder(orders[0]);
-    }
-  }, [selectedOrderId, orders]);
-
-  // Filter orders by role: if retailer, only show their orders; if sales officer, show their assigned area
+  // Strict role-based order isolation
   const userOrders = orders.filter(o => {
-    if (isRetailer && currentUser.retailerId) {
-      return o.retailerId === currentUser.retailerId;
+    if (isAdmin || isOperations) return true;
+    if (isRetailer) {
+      return Boolean(currentUser.retailerId) && o.retailerId === currentUser.retailerId;
     }
-    return true;
+    if (isSalesRep) {
+      const assignedRetailerIds = new Set(
+        retailers.filter(r => r.assignedSalesRepId === currentUser.id).map(r => r.id)
+      );
+      return o.salesRepId === currentUser.id || assignedRetailerIds.has(o.retailerId);
+    }
+    return false;
   });
 
   const filteredOrders = userOrders.filter(o =>
@@ -58,6 +55,17 @@ export const OrderHistoryView: React.FC<OrderHistoryViewProps> = ({ onReorder, s
     o.retailerShopName.toLowerCase().includes(searchQuery.toLowerCase()) ||
     o.currentStage.toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  useEffect(() => {
+    if (selectedOrderId) {
+      const found = userOrders.find(o => o.id === selectedOrderId);
+      if (found) setActiveOrder(found);
+    } else if (filteredOrders.length > 0 && (!activeOrder || !userOrders.some(o => o.id === activeOrder.id))) {
+      setActiveOrder(filteredOrders[0]);
+    } else if (filteredOrders.length === 0 && activeOrder) {
+      setActiveOrder(null);
+    }
+  }, [selectedOrderId, orders, currentUser.id, currentUser.retailerId]);
 
   return (
     <div className="space-y-6">

@@ -168,30 +168,31 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
   };
 
   return (
-    <header className="sticky top-0 z-30 flex h-14 w-full items-center justify-between border-b border-divider bg-surface px-4 md:px-6 shadow-sm">
+    <header className="sticky top-0 z-30 flex h-14 w-full items-center justify-between gap-2 border-b border-divider bg-surface px-3 md:px-6 shadow-sm">
       {/* Left: Mobile hamburger & breadcrumb */}
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
         <button
           type="button"
           onClick={onToggleSidebar}
-          className="rounded-md p-1.5 text-ink-secondary hover:bg-slate-100 hover:text-ink-primary md:hidden"
+          className="rounded-md p-1.5 text-ink-secondary hover:bg-slate-100 hover:text-ink-primary md:hidden shrink-0"
+          aria-label="Toggle Navigation"
         >
           <Menu className="w-5 h-5" />
         </button>
 
-        <div className="flex items-center gap-2 text-xs md:text-sm">
-          <span className="font-semibold text-brand tracking-wide">{settings.businessName || 'K7 Enterprise'}</span>
-          <span className="text-divider font-light">/</span>
-          <span className="text-ink-secondary font-medium">{settings.city ? `${settings.city} Hub` : (settings.district || 'Headquarters')}</span>
-          <span className="text-divider font-light hidden sm:inline">/</span>
-          <span className="text-ink-primary font-semibold hidden sm:inline">{getBreadcrumbTitle(activeTab)}</span>
+        <div className="flex items-center gap-1.5 md:gap-2 text-xs md:text-sm min-w-0 overflow-hidden">
+          <span className="font-semibold text-brand tracking-wide truncate">{settings.businessName || 'K7 Enterprise'}</span>
+          <span className="text-divider font-light hidden sm:inline shrink-0">/</span>
+          <span className="text-ink-secondary font-medium hidden sm:inline truncate">{settings.city ? `${settings.city} Hub` : (settings.district || 'Headquarters')}</span>
+          <span className="text-divider font-light hidden lg:inline shrink-0">/</span>
+          <span className="text-ink-primary font-semibold hidden lg:inline truncate">{getBreadcrumbTitle(activeTab)}</span>
         </div>
       </div>
 
       {/* Right Controls: Search, Role Switcher, Notifications, Profile */}
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
         {/* Global Search Bar with Live Omnibox */}
-        <div ref={searchContainerRef} className="relative w-48 sm:w-64 lg:w-80">
+        <div ref={searchContainerRef} className="relative w-28 sm:w-44 lg:w-64 xl:w-80 shrink-0">
           <div className="relative flex items-center">
             <Search className="w-3.5 h-3.5 text-ink-muted absolute left-3 pointer-events-none" />
             <input
@@ -223,7 +224,7 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
 
           {/* Search Dropdown Results */}
           {isSearchOpen && (
-            <div className="absolute left-0 right-0 mt-1.5 bg-white border border-divider rounded-lg shadow-enterprise-lg z-50 overflow-hidden text-xs max-h-96 overflow-y-auto">
+            <div className="fixed left-3 right-3 top-[3.75rem] sm:absolute sm:top-auto sm:left-0 sm:right-auto sm:mt-1.5 sm:w-full bg-white border border-divider rounded-lg shadow-enterprise-lg z-50 overflow-hidden text-xs max-h-96 overflow-y-auto">
               {isSearching ? (
                 <div className="p-4 text-center text-ink-muted flex items-center justify-center gap-2">
                   <Loader2 className="w-4 h-4 animate-spin text-brand" />
@@ -267,17 +268,17 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
           )}
         </div>
 
-        {/* Developer Testing Role Switcher (Visible ONLY to Administrator in Development Mode) */}
-        {isDevTestMode && isAdmin && (
+        {/* Developer Testing Role Switcher (Strictly Development Mode & Admin Only) */}
+        {import.meta.env.DEV && isDevTestMode && isAdmin && (
           <div className="relative">
             <button
               type="button"
               onClick={() => setShowRoleMenu(!showRoleMenu)}
-              className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-full border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 transition-colors"
+              className="flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 text-xs font-medium rounded-full border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 transition-colors shrink-0"
               title="Development Testing Role Switcher (Gated to Admin)"
             >
               <RoleIcon className={`w-3.5 h-3.5 ${currentRoleInfo.color}`} />
-              <span className="hidden sm:inline font-bold">{currentRoleInfo.label}</span>
+              <span className="hidden xl:inline font-bold">{currentRoleInfo.label}</span>
               <span className="px-1 py-0.2 bg-amber-200 text-amber-900 rounded text-[9px] font-black uppercase tracking-wider">DEV</span>
               <span className="text-[10px] text-amber-700">▼</span>
             </button>
@@ -333,7 +334,7 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar, activeTab, onNa
 
           {/* Notifications Dropdown Drawer */}
           {showNotifDrawer && (
-            <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-lg bg-white border border-divider shadow-enterprise-lg z-50 overflow-hidden">
+            <div className="fixed left-3 right-3 top-[3.75rem] sm:absolute sm:top-auto sm:left-auto sm:right-0 sm:mt-2 sm:w-96 rounded-lg bg-white border border-divider shadow-enterprise-lg z-50 overflow-hidden">
               <div className="flex items-center justify-between px-4 py-3 border-b border-divider bg-slate-50">
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-bold text-ink-primary">Live Notifications</span>

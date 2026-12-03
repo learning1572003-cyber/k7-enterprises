@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useBusiness } from '../../context/BusinessContext';
 import { dataService } from '../../services/dataService';
@@ -16,19 +16,37 @@ interface ShoppingCartViewProps {
 }
 
 export const ShoppingCartView: React.FC<ShoppingCartViewProps> = ({ onOrderPlaced, onContinueShopping }) => {
-  const { currentUser, isRetailer, isSalesRep, isAdmin } = useAuth();
+  const { currentUser, isRetailer, isSalesRep, isAdmin, isOperations } = useAuth();
   const { cart, updateCartQuantity, removeFromCart, clearCart, cartSubtotal, cartGstTotal, cartGrandTotal, settings } = useBusiness();
-  const [retailers] = useState<Retailer[]>(dataService.getRetailers());
+  const [retailers, setRetailers] = useState<Retailer[]>(() => dataService.getRetailers());
 
-  // If a retailer is logged in, use their profile, otherwise allow sales rep / admin to pick retailer
-  const defaultRetailer = retailers.find(r => r.id === currentUser.retailerId) || retailers[0];
-  const [selectedRetailerId, setSelectedRetailerId] = useState(defaultRetailer?.id || '');
+  useEffect(() => {
+    return dataService.subscribe('k7_retailers', () => {
+      setRetailers(dataService.getRetailers());
+    });
+  }, []);
+
+  const availableRetailers = retailers.filter(r => {
+    if (!r.isActive) return false;
+    if (isAdmin || isOperations) return true;
+    if (isSalesRep) return !r.assignedSalesRepId || r.assignedSalesRepId === currentUser.id;
+    if (isRetailer) return Boolean(currentUser.retailerId) && r.id === currentUser.retailerId;
+    return false;
+  });
+
+  // Never fall back to another retailer's shop for retailer accounts
+  const linkedRetailer = isRetailer
+    ? (currentUser.retailerId ? retailers.find(r => r.id === currentUser.retailerId && r.isActive) || null : null)
+    : null;
+  const [selectedRetailerId, setSelectedRetailerId] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CREDIT');
   const [orderNotes, setOrderNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [placedOrder, setPlacedOrder] = useState<SalesOrder | null>(null);
 
-  const selectedRetailer = retailers.find(r => r.id === selectedRetailerId) || defaultRetailer;
+  const selectedRetailer = isRetailer
+    ? linkedRetailer
+    : (availableRetailers.find(r => r.id === selectedRetailerId) || availableRetailers[0] || null);
 
   // Credit limit calculation
   const wouldExceedCredit = paymentMethod === 'CREDIT' && (
@@ -250,19 +268,29 @@ export const ShoppingCartView: React.FC<ShoppingCartViewProps> = ({ onOrderPlace
             </h3>
 
             {/* Retailer Selector for Sales Rep / Admin */}
+            {isRetailer && !selectedRetailer && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded text-rose-800 text-xs">
+                Your retailer account is not yet linked to an active retail shop profile. Please contact the Administrator before placing orders.
+              </div>
+            )}
+
             {!isRetailer && (
               <div>
                 <label className="block text-xs font-semibold text-ink-primary mb-1">Select Ordering Retailer *</label>
                 <select
-                  value={selectedRetailerId}
+                  value={selectedRetailer?.id || ''}
                   onChange={e => setSelectedRetailerId(e.target.value)}
                   className="w-full p-2 border border-divider rounded bg-white text-xs"
                 >
-                  {retailers.map(r => (
-                    <option key={r.id} value={r.id}>
-                      {r.shopName} ({r.area}) — Limit: {formatINR(r.creditLimit)}
-                    </option>
-                  ))}
+                  {availableRetailers.length === 0 ? (
+                    <option value="">No active retailers available</option>
+                  ) : (
+                    availableRetailers.map(r => (
+                      <option key={r.id} value={r.id}>
+                        {r.shopName} ({r.area}) — Limit: {formatINR(r.creditLimit)}
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
             )}
@@ -345,6 +373,7 @@ export const ShoppingCartView: React.FC<ShoppingCartViewProps> = ({ onOrderPlace
             <Button
               variant="primary"
               size="lg"
+              disabled={!selectedRetailer || isSubmitting}
               onClick={handlePlaceOrder}
               isLoading={isSubmitting}
               className="w-full shadow-md"

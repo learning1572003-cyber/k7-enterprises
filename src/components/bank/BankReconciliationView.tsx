@@ -33,10 +33,22 @@ export const BankReconciliationView: React.FC = () => {
     });
   }, []);
 
-  const selectedBank = bankAccounts.find(b => b.id === selectedAccountId) || bankAccounts[0];
+  const selectedBank = bankAccounts.find(b => b.id === selectedAccountId) || bankAccounts[0] || null;
+
+  useEffect(() => {
+    if (bankAccounts.length > 0 && !bankAccounts.some(b => b.id === selectedAccountId)) {
+      setSelectedAccountId(bankAccounts[0].id);
+    } else if (bankAccounts.length === 0 && selectedAccountId !== '') {
+      setSelectedAccountId('');
+    }
+  }, [bankAccounts, selectedAccountId]);
 
   const handleProcessImport = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedBank) {
+      alert('Please configure a bank account in Business Settings before importing a statement.');
+      return;
+    }
     const rows = sampleTxLines.trim().split('\n');
     const parsedTxs: Omit<BankStatementTransaction, 'id' | 'statementId' | 'matchStatus'>[] = [];
 
@@ -59,9 +71,17 @@ export const BankReconciliationView: React.FC = () => {
       return;
     }
 
-    dataService.importBankStatement(selectedBank.id, importFileName, parsedTxs, currentUser);
-    setIsImportModalOpen(false);
+    try {
+      dataService.importBankStatement(selectedBank.id, importFileName, parsedTxs, currentUser);
+      setIsImportModalOpen(false);
+    } catch (err: any) {
+      alert(err?.message || 'Failed to import bank statement.');
+    }
   };
+
+  const bankStatements = selectedBank
+    ? statements.filter(s => s.bankAccountId === selectedBank.id)
+    : [];
 
   return (
     <div className="space-y-6">
@@ -80,6 +100,7 @@ export const BankReconciliationView: React.FC = () => {
           variant="primary"
           size="sm"
           icon={Upload}
+          disabled={!selectedBank}
           onClick={() => setIsImportModalOpen(true)}
         >
           Import Bank Statement (CSV)
@@ -128,7 +149,7 @@ export const BankReconciliationView: React.FC = () => {
       <div className="bg-surface border border-divider rounded-lg shadow-enterprise overflow-hidden">
         <div className="p-4 border-b border-divider bg-slate-50 flex items-center justify-between">
           <h3 className="text-xs font-bold text-ink-primary uppercase tracking-wider">
-            Statement Reconciliation History ({selectedBank?.bankName})
+            Statement Reconciliation History ({selectedBank?.bankName || 'No Bank Account Configured'})
           </h3>
           <span className="text-xs text-ink-muted">GL Linked Account</span>
         </div>
@@ -148,14 +169,16 @@ export const BankReconciliationView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-divider/70 text-ink-primary">
-              {statements.filter(s => s.bankAccountId === selectedBank.id).length === 0 ? (
+              {bankStatements.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-ink-muted">
-                    No bank statements imported for this account. Click "Import Bank Statement" to test automated reconciliation.
+                    {selectedBank
+                      ? 'No bank statements imported for this account. Click "Import Bank Statement" to test automated reconciliation.'
+                      : 'Add a commercial bank account in Business Settings to begin bank reconciliation.'}
                   </td>
                 </tr>
               ) : (
-                statements.filter(s => s.bankAccountId === selectedBank.id).map(stmt => (
+                bankStatements.map(stmt => (
                   <tr key={stmt.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="py-3 px-4">
                       <div className="font-semibold text-ink-primary flex items-center gap-1.5">

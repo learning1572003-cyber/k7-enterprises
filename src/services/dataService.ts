@@ -33,11 +33,33 @@ import type { BankAccount, BankStatement, BankStatementTransaction } from '../ty
 import type { CollectionReceipt, PettyExpense, CustomerCreditProfile, SupplierCreditorProfile } from '../types/credit';
 import type { AppNotification, AuditLog } from '../types/notification';
 import type { BusinessSettings, Retailer, UserProfile, UserRole } from '../types/auth';
+import {
+  canApproveUsers,
+  canManageDelegates,
+  evaluateAccountAccess,
+  isMainAdminUser,
+  sanitizeUserProfile
+} from './authService';
+
+const VALID_STAGE_TRANSITIONS: Record<DeliveryStage, DeliveryStage[]> = {
+  PENDING_APPROVAL: ['ACCEPTED', 'CANCELLED'],
+  ORDER_PLACED: ['ACCEPTED', 'CANCELLED'],
+  ACCEPTED: ['STOCK_ALLOCATED', 'CANCELLED'],
+  STOCK_ALLOCATED: ['PACKING_IN_PROGRESS', 'CANCELLED'],
+  PACKING_IN_PROGRESS: ['READY_FOR_DISPATCH', 'CANCELLED'],
+  READY_FOR_DISPATCH: ['DISPATCHED', 'CANCELLED'],
+  DISPATCHED: ['OUT_FOR_DELIVERY', 'DELIVERED', 'FAILED_DELIVERY'],
+  OUT_FOR_DELIVERY: ['DELIVERED', 'FAILED_DELIVERY'],
+  FAILED_DELIVERY: ['OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED'],
+  DELIVERED: [],
+  CANCELLED: []
+};
 
 type Listener = () => void;
 
 class EnterpriseDataService {
   private listeners: Map<string, Set<Listener>> = new Map();
+  private lastStorageError: string | null = null;
 
   // Storage keys
   private readonly K_STORAGE_VERSION = 'k7_storage_version';
@@ -66,6 +88,16 @@ class EnterpriseDataService {
     this.initializeDefaults();
   }
 
+  public getLastStorageError(): string | null {
+    return this.lastStorageError;
+  }
+
+  private isQuotaError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { name?: string; code?: number };
+    return e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014;
+  }
+
   private getItem<T>(key: string, defaultVal: T): T {
     try {
       const data = localStorage.getItem(key);
@@ -80,9 +112,28 @@ class EnterpriseDataService {
   private setItem<T>(key: string, value: T) {
     try {
       localStorage.setItem(key, JSON.stringify(value));
+      this.lastStorageError = null;
       this.notify(key);
     } catch (e) {
+      // Attempt graceful trim for auxiliary logs/notifications if quota exceeded
+      if (this.isQuotaError(e) && Array.isArray(value) && (key === this.K_AUDIT_LOGS || key === this.K_NOTIFICATIONS)) {
+        try {
+          const trimmed = value.slice(0, Math.max(25, Math.floor(value.length / 2)));
+          localStorage.setItem(key, JSON.stringify(trimmed));
+          this.notify(key);
+          return;
+        } catch {
+          // Fall through to structured error
+        }
+      }
+
+      const msg = this.isQuotaError(e)
+        ? 'Browser storage quota exceeded. Please remove large embedded images or free storage space before saving.'
+        : `Failed to save ${key} to local storage.`;
+      this.lastStorageError = msg;
       console.error(`Error saving ${key} to storage:`, e);
+      this.notify(key);
+      throw new Error(msg);
     }
   }
 
@@ -113,6 +164,9 @@ class EnterpriseDataService {
    * Clears all demo transactions, products, orders, and balances.
    */
   public resetToCleanState(actor?: UserProfile) {
+    if (actor) {
+      this.assertAuthorizedActor(actor, ['admin'], 'RESET_CLEAN_STATE', 'BUSINESS', 'biz_default', 'System Storage');
+    }
     this.setItem(this.K_SETTINGS, INITIAL_BUSINESS_SETTINGS);
     this.setItem(this.K_USERS, INITIAL_USERS);
     this.setItem(this.K_RETAILERS, INITIAL_RETAILERS);
@@ -173,80 +227,539 @@ class EnterpriseDataService {
     }
   }
 
+  private resolveActor(actor: UserProfile): UserProfile {
+    const stored = this.getUsers().find(u => u.id === actor.id);
+    return stored || sanitizeUserProfile(actor);
+  }
+
+  private isActorAllowed(
+    actor: UserProfile | undefined,
+    allowedRoles: UserRole[]
+  ): { allowed: boolean; effectiveActor?: UserProfile; message?: string } {
+    if (!actor) {
+      return { allowed: false, message: 'Authentication required for this operation.' };
+    }
+    const effective = this.resolveActor(actor);
+    if (evaluateAccountAccess(effective) !== 'ALLOWED') {
+      return { allowed: false, effectiveActor: effective, message: 'Account must be verified and active to perform this action.' };
+    }
+    if (!allowedRoles.includes(effective.role)) {
+      return {
+        allowed: false,
+        effectiveActor: effective,
+        message: `Access Denied: Role "${effective.role}" is not permitted to perform this operation.`
+      };
+    }
+    return { allowed: true, effectiveActor: effective };
+  }
+
+  private assertAuthorizedActor(
+    actor: UserProfile,
+    allowedRoles: UserRole[],
+    action: string,
+    module: AuditLog['module'],
+    entityId: string,
+    entityName: string
+  ): UserProfile {
+    const check = this.isActorAllowed(actor, allowedRoles);
+    if (!check.allowed || !check.effectiveActor) {
+      this.logAudit(
+        check.effectiveActor || actor,
+        `DENIED_${action}`,
+        module,
+        entityId,
+        entityName,
+        check.message || 'Unauthorized operation blocked',
+        'DENIED'
+      );
+      throw new Error(check.message || 'Unauthorized operation.');
+    }
+    return check.effectiveActor;
+  }
+
+  public canTransitionStage(
+    order: SalesOrder,
+    newStage: DeliveryStage,
+    actor: UserProfile
+  ): { allowed: boolean; message?: string } {
+    const effective = this.resolveActor(actor);
+    if (evaluateAccountAccess(effective) !== 'ALLOWED') {
+      return { allowed: false, message: 'Account must be verified and active.' };
+    }
+    if (order.currentStage === 'DELIVERED' && newStage !== 'DELIVERED') {
+      return { allowed: false, message: 'Delivered orders cannot be moved back to an earlier stage.' };
+    }
+    if (order.currentStage === 'CANCELLED') {
+      return { allowed: false, message: 'Cancelled orders cannot be altered.' };
+    }
+    const allowedNext = VALID_STAGE_TRANSITIONS[order.currentStage] || [];
+    if (!allowedNext.includes(newStage)) {
+      return {
+        allowed: false,
+        message: `Invalid stage transition from ${order.currentStage} to ${newStage}.`
+      };
+    }
+
+    if (newStage === 'CANCELLED') {
+      if (effective.role === 'admin' || effective.role === 'distributor') {
+        return { allowed: true };
+      }
+      if (
+        effective.role === 'retailer' &&
+        Boolean(effective.retailerId) &&
+        effective.retailerId === order.retailerId &&
+        (order.currentStage === 'ORDER_PLACED' || order.currentStage === 'PENDING_APPROVAL')
+      ) {
+        return { allowed: true };
+      }
+      return { allowed: false, message: 'Access Denied: Only Administrator or Operations Manager can cancel orders at this stage.' };
+    }
+
+    if (newStage === 'OUT_FOR_DELIVERY' || newStage === 'DELIVERED' || newStage === 'FAILED_DELIVERY') {
+      if (effective.role === 'admin' || effective.role === 'distributor' || effective.role === 'delivery') {
+        return { allowed: true };
+      }
+      return { allowed: false, message: 'Access Denied: Only Delivery Staff, Operations, or Administrator can update delivery dropoff stages.' };
+    }
+
+    // ACCEPTED, STOCK_ALLOCATED, PACKING_IN_PROGRESS, READY_FOR_DISPATCH, DISPATCHED
+    if (effective.role === 'admin' || effective.role === 'distributor') {
+      return { allowed: true };
+    }
+    return { allowed: false, message: 'Access Denied: Only Administrator or Operations Manager can advance order fulfillment stages.' };
+  }
+
   // --- BUSINESS SETTINGS ---
   public getSettings(): BusinessSettings {
     return this.getItem(this.K_SETTINGS, INITIAL_BUSINESS_SETTINGS);
   }
 
   public updateSettings(settings: Partial<BusinessSettings>, actor: UserProfile) {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin'], 'UPDATE_SETTINGS', 'BUSINESS', 'biz_default', 'Business Settings');
     const current = this.getSettings();
     const updated = { ...current, ...settings };
     this.setItem(this.K_SETTINGS, updated);
-    this.logAudit(actor, 'UPDATE_SETTINGS', 'BUSINESS', current.id || 'biz_default', 'Business Settings', 'Updated company profile and settings');
+    this.logAudit(verifiedActor, 'UPDATE_SETTINGS', 'BUSINESS', current.id || 'biz_default', 'Business Settings', 'Updated company profile and settings');
     return updated;
   }
 
   // --- USERS ---
   public getUsers(): UserProfile[] {
-    return this.getItem(this.K_USERS, INITIAL_USERS);
+    return this.getItem(this.K_USERS, INITIAL_USERS).map(u => sanitizeUserProfile(u));
   }
 
-  public saveUser(user: UserProfile, actor: UserProfile) {
+  public syncUsersFromFirestore(firestoreUsers: UserProfile[]) {
+    const sanitized = firestoreUsers.map(u => sanitizeUserProfile(u));
+    this.setItem(this.K_USERS, sanitized);
+  }
+
+  public isUsernameAvailable(username: string): boolean {
+    const clean = username.trim().toLowerCase();
+    if (!clean) return false;
+    return !this.getUsers().some(u => u.username?.toLowerCase() === clean);
+  }
+
+  public registerUserAccount(params: {
+    id?: string;
+    name: string;
+    username: string;
+    email: string;
+    phone: string;
+    emailVerified?: boolean;
+  }): { success: boolean; user?: UserProfile; message?: string } {
     const users = this.getUsers();
-    const idx = users.findIndex(u => u.id === user.id);
+    const cleanEmail = params.email.trim().toLowerCase();
+    const cleanUsername = params.username.trim().toLowerCase();
+
+    if (users.some(u => u.email.toLowerCase() === cleanEmail)) {
+      return { success: false, message: 'An account with this email address already exists.' };
+    }
+    if (users.some(u => u.username?.toLowerCase() === cleanUsername)) {
+      return { success: false, message: `Username "${cleanUsername}" is already taken.` };
+    }
+
+    const settings = this.getSettings();
+    const now = new Date().toISOString();
+    const uid = params.id || `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const newUser = sanitizeUserProfile({
+      id: uid,
+      uid,
+      name: params.name.trim(),
+      username: cleanUsername,
+      email: cleanEmail,
+      phone: params.phone.trim(),
+      role: 'retailer',
+      status: 'PENDING',
+      emailVerified: Boolean(params.emailVerified),
+      isMainAdmin: false,
+      isDelegate: false,
+      businessId: settings.id || 'biz_default',
+      businessName: settings.businessName || 'K7 Enterprises',
+      isActive: false,
+      createdAt: now
+    });
+
+    users.push(newUser);
+    this.setItem(this.K_USERS, users);
+
+    this.logAudit(
+      newUser,
+      'USER_REGISTERED',
+      'AUTH',
+      newUser.id,
+      newUser.name,
+      `Self-registered (@${cleanUsername}); awaiting email verification and admin approval`
+    );
+
+    this.addNotification({
+      type: 'AUTH_USER_REGISTERED',
+      title: 'New Account Registration',
+      message: `${newUser.name} (@${cleanUsername}) registered and requires email verification & approval.`,
+      severity: 'info',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: newUser.id
+    });
+
+    return { success: true, user: newUser };
+  }
+
+  public markEmailVerified(userId: string): { success: boolean; user?: UserProfile; message?: string } {
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === userId);
+    if (idx < 0) return { success: false, message: 'User account not found.' };
+
+    const updated = sanitizeUserProfile({ ...users[idx], emailVerified: true });
+    users[idx] = updated;
+    this.setItem(this.K_USERS, users);
+
+    this.logAudit(
+      updated,
+      'EMAIL_VERIFIED',
+      'AUTH',
+      updated.id,
+      updated.name,
+      `Email address ${updated.email} verified`
+    );
+
+    this.addNotification({
+      type: 'AUTH_EMAIL_VERIFIED',
+      title: 'Account Ready for Approval',
+      message: `${updated.name} verified ${updated.email} and is waiting for role assignment and approval.`,
+      severity: 'info',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: updated.id
+    });
+
+    return { success: true, user: updated };
+  }
+
+  public approveUserAccount(
+    targetUserId: string,
+    assignedRole: UserRole,
+    actor: UserProfile
+  ): { success: boolean; user?: UserProfile; message?: string } {
+    if (!canApproveUsers(actor)) {
+      this.logAudit(actor, 'DENIED_APPROVE_USER', 'AUTH', targetUserId, targetUserId, 'Unauthorized approval attempt', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator or an authorized delegate can approve accounts.' };
+    }
+    if (targetUserId === actor.id) {
+      this.logAudit(actor, 'DENIED_SELF_APPROVAL', 'AUTH', targetUserId, actor.name, 'Blocked self-approval attempt', 'DENIED');
+      return { success: false, message: 'Users cannot approve their own account.' };
+    }
+
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === targetUserId);
+    if (idx < 0) return { success: false, message: 'Target user not found.' };
+
+    const target = users[idx];
+    if (!target.emailVerified) {
+      return { success: false, message: 'Email verification is required before an administrator can approve this account.' };
+    }
+    if (assignedRole === 'admin' && !isMainAdminUser(actor)) {
+      this.logAudit(actor, 'DENIED_ADMIN_ASSIGNMENT', 'AUTH', target.id, target.name, 'Delegate attempted to assign admin role', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator can assign the Administrator role.' };
+    }
+
+    const now = new Date().toISOString();
+    const approved = sanitizeUserProfile({
+      ...target,
+      role: assignedRole,
+      status: 'ACTIVE',
+      isActive: true,
+      approvedBy: actor.id,
+      approvedAt: now,
+      rejectedBy: undefined,
+      rejectedAt: undefined,
+      rejectionReason: undefined
+    });
+
+    users[idx] = approved;
+    this.setItem(this.K_USERS, users);
+
+    this.logAudit(
+      actor,
+      'APPROVE_USER',
+      'AUTH',
+      approved.id,
+      approved.name,
+      `Approved account with role ${assignedRole.toUpperCase()}`
+    );
+
+    this.addNotification({
+      type: 'AUTH_USER_APPROVED',
+      title: 'Account Approved',
+      message: `${approved.name} was approved as ${assignedRole.toUpperCase()} by ${actor.name}.`,
+      severity: 'success',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: approved.id
+    });
+
+    return { success: true, user: approved };
+  }
+
+  public rejectUserAccount(
+    targetUserId: string,
+    reason: string,
+    actor: UserProfile
+  ): { success: boolean; user?: UserProfile; message?: string } {
+    if (!canApproveUsers(actor)) {
+      this.logAudit(actor, 'DENIED_REJECT_USER', 'AUTH', targetUserId, targetUserId, 'Unauthorized rejection attempt', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator or an authorized delegate can reject accounts.' };
+    }
+    if (targetUserId === actor.id) {
+      return { success: false, message: 'You cannot reject your own account.' };
+    }
+
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === targetUserId);
+    if (idx < 0) return { success: false, message: 'Target user not found.' };
+
+    const target = users[idx];
+    if (target.isMainAdmin) {
+      return { success: false, message: 'The Main Administrator account cannot be rejected.' };
+    }
+
+    const now = new Date().toISOString();
+    const rejected = sanitizeUserProfile({
+      ...target,
+      status: 'REJECTED',
+      isActive: false,
+      isDelegate: false,
+      rejectedBy: actor.id,
+      rejectedAt: now,
+      rejectionReason: reason.trim() || 'Registration declined by administrator'
+    });
+
+    users[idx] = rejected;
+    this.setItem(this.K_USERS, users);
+
+    this.logAudit(
+      actor,
+      'REJECT_USER',
+      'AUTH',
+      rejected.id,
+      rejected.name,
+      `Rejected account: ${rejected.rejectionReason}`
+    );
+
+    this.addNotification({
+      type: 'AUTH_USER_REJECTED',
+      title: 'Account Registration Rejected',
+      message: `${rejected.name}'s registration was rejected by ${actor.name}.`,
+      severity: 'warning',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: rejected.id
+    });
+
+    return { success: true, user: rejected };
+  }
+
+  public setUserDelegateStatus(
+    targetUserId: string,
+    isDelegate: boolean,
+    actor: UserProfile
+  ): { success: boolean; user?: UserProfile; message?: string } {
+    if (!canManageDelegates(actor)) {
+      this.logAudit(actor, 'DENIED_DELEGATE_CHANGE', 'AUTH', targetUserId, targetUserId, 'Non-Main-Admin attempted to modify delegate status', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator can appoint or revoke authorized delegates.' };
+    }
+
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === targetUserId);
+    if (idx < 0) return { success: false, message: 'Target user not found.' };
+
+    const target = users[idx];
+    if (target.isMainAdmin) {
+      return { success: false, message: 'Cannot alter delegate status on the Main Administrator account.' };
+    }
+    if (isDelegate && (target.status !== 'ACTIVE' || !target.isActive || !target.emailVerified)) {
+      return { success: false, message: 'Only verified, active accounts can be appointed as authorized delegates.' };
+    }
+
+    const now = new Date().toISOString();
+    const updated = sanitizeUserProfile({
+      ...target,
+      role: isDelegate ? 'admin' : (target.role === 'admin' ? 'distributor' : target.role),
+      isDelegate,
+      delegatedBy: isDelegate ? actor.id : undefined,
+      delegatedAt: isDelegate ? now : undefined
+    });
+
+    users[idx] = updated;
+    this.setItem(this.K_USERS, users);
+
+    this.logAudit(
+      actor,
+      isDelegate ? 'GRANT_DELEGATE' : 'REVOKE_DELEGATE',
+      'AUTH',
+      updated.id,
+      updated.name,
+      isDelegate ? 'Appointed as Authorized Admin Delegate' : 'Revoked Authorized Admin Delegate status'
+    );
+
+    this.addNotification({
+      type: isDelegate ? 'AUTH_DELEGATE_GRANTED' : 'AUTH_DELEGATE_REVOKED',
+      title: isDelegate ? 'Authorized Delegate Appointed' : 'Delegate Access Revoked',
+      message: `${updated.name} ${isDelegate ? 'was appointed as an authorized delegate' : 'had delegate permissions revoked'} by Main Admin ${actor.name}.`,
+      severity: 'warning',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: updated.id
+    });
+
+    return { success: true, user: updated };
+  }
+
+  public saveUser(user: UserProfile, actor: UserProfile): { success: boolean; message?: string } {
+    const users = this.getUsers();
+    const sanitizedIncoming = sanitizeUserProfile(user);
+    const idx = users.findIndex(u => u.id === sanitizedIncoming.id);
     const isNew = idx < 0;
     const oldUser = !isNew ? users[idx] : null;
 
+    // Self-edit guard: users cannot change their own role, approval status, or delegate/main-admin flags
+    if (oldUser && sanitizedIncoming.id === actor.id) {
+      if (
+        oldUser.role !== sanitizedIncoming.role ||
+        oldUser.status !== sanitizedIncoming.status ||
+        oldUser.isActive !== sanitizedIncoming.isActive ||
+        Boolean(oldUser.isDelegate) !== Boolean(sanitizedIncoming.isDelegate) ||
+        Boolean(oldUser.isMainAdmin) !== Boolean(sanitizedIncoming.isMainAdmin)
+      ) {
+        this.logAudit(actor, 'DENIED_SELF_PRIVILEGE_CHANGE', 'AUTH', actor.id, actor.name, 'Blocked attempt to modify own role or approval status', 'DENIED');
+        return { success: false, message: 'Security Policy: Users cannot alter their own role, approval status, or delegate privileges.' };
+      }
+      const selfUpdated = sanitizeUserProfile({
+        ...oldUser,
+        name: sanitizedIncoming.name,
+        phone: sanitizedIncoming.phone,
+        address: sanitizedIncoming.address,
+        city: sanitizedIncoming.city,
+        pincode: sanitizedIncoming.pincode
+      });
+      users[idx] = selfUpdated;
+      this.setItem(this.K_USERS, users);
+      this.logAudit(actor, 'UPDATE_USER', 'USERS', selfUpdated.id, selfUpdated.name, 'Updated own contact profile');
+      return { success: true };
+    }
+
+    // Actor permission checks for modifying or creating other accounts
+    if (!canApproveUsers(actor)) {
+      this.logAudit(actor, 'DENIED_USER_MUTATION', 'AUTH', sanitizedIncoming.id, sanitizedIncoming.name, 'Unauthorized user modification attempt', 'DENIED');
+      return { success: false, message: 'Access Denied: Only the Main Administrator or an authorized delegate can manage user accounts.' };
+    }
+
+    if (oldUser?.isMainAdmin && !isMainAdminUser(actor)) {
+      this.logAudit(actor, 'DENIED_MAIN_ADMIN_MUTATION', 'AUTH', oldUser.id, oldUser.name, 'Delegate attempted to modify Main Administrator', 'DENIED');
+      return { success: false, message: 'Access Denied: Only the Main Administrator can modify the Main Administrator account.' };
+    }
+
+    // Prevent non-Main-Admin from assigning 'admin' or delegate privileges
+    if (!isMainAdminUser(actor)) {
+      if (
+        (sanitizedIncoming.role === 'admin' && oldUser?.role !== 'admin') ||
+        Boolean(sanitizedIncoming.isDelegate) !== Boolean(oldUser?.isDelegate) ||
+        Boolean(sanitizedIncoming.isMainAdmin) !== Boolean(oldUser?.isMainAdmin)
+      ) {
+        this.logAudit(actor, 'DENIED_PRIVILEGE_ESCALATION', 'AUTH', sanitizedIncoming.id, sanitizedIncoming.name, 'Delegate attempted admin/delegate escalation', 'DENIED');
+        return { success: false, message: 'Only the Main Administrator can assign Administrator or Delegate privileges.' };
+      }
+    }
+
+    // Synchronize status and isActive accurately
+    let effectiveStatus = sanitizedIncoming.status;
+    if (oldUser && oldUser.isActive !== user.isActive && user.status === oldUser.status) {
+      effectiveStatus = user.isActive ? 'ACTIVE' : 'SUSPENDED';
+    }
+    const finalUser = sanitizeUserProfile({
+      ...(oldUser || {}),
+      ...sanitizedIncoming,
+      status: effectiveStatus,
+      isActive: effectiveStatus === 'ACTIVE',
+      isMainAdmin: oldUser ? oldUser.isMainAdmin : false
+    });
+
     if (!isNew) {
-      users[idx] = { ...users[idx], ...user };
+      users[idx] = finalUser;
     } else {
-      users.push(user);
+      users.push(finalUser);
     }
     this.setItem(this.K_USERS, users);
-    
+
     const action = isNew
       ? 'CREATE_USER'
-      : (oldUser && oldUser.isActive !== user.isActive
-          ? (user.isActive ? 'ACTIVATE_USER' : 'SUSPEND_USER')
-          : (oldUser && oldUser.role !== user.role ? 'CHANGE_ROLE' : 'UPDATE_USER'));
+      : (oldUser && oldUser.isActive !== finalUser.isActive
+          ? (finalUser.isActive ? 'ACTIVATE_USER' : 'SUSPEND_USER')
+          : (oldUser && oldUser.role !== finalUser.role ? 'CHANGE_ROLE' : 'UPDATE_USER'));
 
-    this.logAudit(actor, action, 'USERS', user.id, user.name, `Role: ${user.role}, Active: ${user.isActive}`);
+    this.logAudit(actor, action, 'USERS', finalUser.id, finalUser.name, `Role: ${finalUser.role}, Status: ${finalUser.status}`);
 
     // Notify Administrator
     if (isNew) {
       this.addNotification({
         type: 'AUTH_USER_CREATED',
         title: 'New Account Created',
-        message: `${user.name} was added as ${user.role.toUpperCase()} by ${actor.name}.`,
+        message: `${finalUser.name} was added as ${finalUser.role.toUpperCase()} by ${actor.name}.`,
         severity: 'success',
         category: 'AUTH',
         targetRole: 'admin',
         linkToTab: 'users',
-        relatedEntityId: user.id
+        relatedEntityId: finalUser.id
       });
-    } else if (oldUser && oldUser.isActive !== user.isActive) {
+    } else if (oldUser && oldUser.isActive !== finalUser.isActive) {
       this.addNotification({
-        type: user.isActive ? 'AUTH_USER_ACTIVATED' : 'AUTH_USER_SUSPENDED',
-        title: user.isActive ? 'Account Reactivated' : 'Account Suspended',
-        message: `Account access for ${user.name} (${user.role.toUpperCase()}) was ${user.isActive ? 'reactivated' : 'suspended'}.`,
-        severity: user.isActive ? 'info' : 'warning',
+        type: finalUser.isActive ? 'AUTH_USER_ACTIVATED' : 'AUTH_USER_SUSPENDED',
+        title: finalUser.isActive ? 'Account Reactivated' : 'Account Suspended',
+        message: `Account access for ${finalUser.name} (${finalUser.role.toUpperCase()}) was ${finalUser.isActive ? 'reactivated' : 'suspended'}.`,
+        severity: finalUser.isActive ? 'info' : 'warning',
         category: 'AUTH',
         targetRole: 'admin',
         linkToTab: 'users',
-        relatedEntityId: user.id
+        relatedEntityId: finalUser.id
       });
-    } else if (oldUser && oldUser.role !== user.role) {
+    } else if (oldUser && oldUser.role !== finalUser.role) {
       this.addNotification({
         type: 'AUTH_ROLE_CHANGED',
         title: 'Role Assignment Modified',
-        message: `${user.name}'s role changed from ${oldUser.role.toUpperCase()} to ${user.role.toUpperCase()}.`,
+        message: `${finalUser.name}'s role changed from ${oldUser.role.toUpperCase()} to ${finalUser.role.toUpperCase()}.`,
         severity: 'warning',
         category: 'AUTH',
         targetRole: 'admin',
         linkToTab: 'users',
-        relatedEntityId: user.id
+        relatedEntityId: finalUser.id
       });
     }
+
+    return { success: true };
   }
 
   // --- RETAILERS ---
@@ -255,6 +768,7 @@ class EnterpriseDataService {
   }
 
   public saveRetailer(retailer: Retailer, actor: UserProfile) {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'SAVE_RETAILER', 'USERS', retailer.id, retailer.shopName);
     const list = this.getRetailers();
     const idx = list.findIndex(r => r.id === retailer.id);
     if (idx >= 0) {
@@ -263,7 +777,7 @@ class EnterpriseDataService {
       list.push(retailer);
     }
     this.setItem(this.K_RETAILERS, list);
-    this.logAudit(actor, idx >= 0 ? 'UPDATE_RETAILER' : 'CREATE_RETAILER', 'USERS', retailer.id, retailer.shopName, `Credit limit: ₹${retailer.creditLimit}`);
+    this.logAudit(verifiedActor, idx >= 0 ? 'UPDATE_RETAILER' : 'CREATE_RETAILER', 'USERS', retailer.id, retailer.shopName, `Credit limit: ₹${retailer.creditLimit}`);
   }
 
   // --- SUPPLIERS ---
@@ -272,6 +786,7 @@ class EnterpriseDataService {
   }
 
   public saveSupplier(supplier: Supplier, actor: UserProfile) {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'SAVE_SUPPLIER', 'PURCHASE', supplier.id, supplier.name);
     const list = this.getSuppliers();
     const idx = list.findIndex(s => s.id === supplier.id);
     if (idx >= 0) {
@@ -280,7 +795,7 @@ class EnterpriseDataService {
       list.push(supplier);
     }
     this.setItem(this.K_SUPPLIERS, list);
-    this.logAudit(actor, idx >= 0 ? 'UPDATE_SUPPLIER' : 'CREATE_SUPPLIER', 'PURCHASE', supplier.id, supplier.name, `GSTIN: ${supplier.gstin}`);
+    this.logAudit(verifiedActor, idx >= 0 ? 'UPDATE_SUPPLIER' : 'CREATE_SUPPLIER', 'PURCHASE', supplier.id, supplier.name, `GSTIN: ${supplier.gstin}`);
   }
 
   // --- PRODUCTS & CATALOGUE ---
@@ -293,6 +808,7 @@ class EnterpriseDataService {
   }
 
   public saveProduct(product: Product, actor: UserProfile): Product {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'SAVE_PRODUCT', 'CATALOGUE', product.id, product.name);
     const products = this.getProducts();
     const idx = products.findIndex(p => p.id === product.id);
     const now = new Date().toISOString();
@@ -305,7 +821,7 @@ class EnterpriseDataService {
       products.push(saved);
     }
     this.setItem(this.K_PRODUCTS, products);
-    this.logAudit(actor, idx >= 0 ? 'UPDATE_PRODUCT' : 'CREATE_PRODUCT', 'CATALOGUE', saved.id, saved.name, `SKU: ${saved.sku}, MRP: ₹${saved.mrp}`);
+    this.logAudit(verifiedActor, idx >= 0 ? 'UPDATE_PRODUCT' : 'CREATE_PRODUCT', 'CATALOGUE', saved.id, saved.name, `SKU: ${saved.sku}, MRP: ₹${saved.mrp}`);
     return saved;
   }
 
@@ -329,6 +845,24 @@ class EnterpriseDataService {
     salesRep?: UserProfile;
     actor: UserProfile;
   }): { success: boolean; order?: SalesOrder; message?: string } {
+    const actorCheck = this.isActorAllowed(orderData.actor, ['admin', 'distributor', 'sales_rep', 'retailer']);
+    if (!actorCheck.allowed || !actorCheck.effectiveActor) {
+      this.logAudit(orderData.actor, 'DENIED_CREATE_ORDER', 'ORDERS', orderData.retailer?.id || 'order', orderData.retailer?.shopName || 'Order', actorCheck.message || 'Unauthorized order placement', 'DENIED');
+      return { success: false, message: actorCheck.message || 'You are not authorized to place sales orders.' };
+    }
+    const effectiveActor = actorCheck.effectiveActor;
+
+    if (effectiveActor.role === 'retailer') {
+      if (!effectiveActor.retailerId || effectiveActor.retailerId !== orderData.retailer.id) {
+        this.logAudit(effectiveActor, 'DENIED_ORDER_IMPERSONATION', 'ORDERS', orderData.retailer.id, orderData.retailer.shopName, 'Retailer attempted to place order for an unlinked or different shop', 'DENIED');
+        return { success: false, message: 'Security Policy: Retailer accounts can only place orders for their own linked retail shop.' };
+      }
+    }
+
+    if (orderData.retailer.isActive === false) {
+      return { success: false, message: `Retail shop "${orderData.retailer.shopName}" is inactive and cannot place new orders.` };
+    }
+
     const products = this.getProducts();
     const orderItems: OrderItem[] = [];
     let subTotal = 0;
@@ -509,15 +1043,20 @@ class EnterpriseDataService {
     if (idx < 0) return { success: false, message: 'Order not found' };
 
     const order = orders[idx];
+    const effectiveActor = this.resolveActor(actor);
 
-    // Business rule: Once DELIVERED, it cannot silently regress to earlier states
-    if (order.currentStage === 'DELIVERED' && newStage !== 'DELIVERED') {
-      return { success: false, message: 'Delivered orders cannot be moved back to an earlier stage.' };
-    }
-
-    // Business rule: Cancelled orders cannot be moved
-    if (order.currentStage === 'CANCELLED') {
-      return { success: false, message: 'Cancelled orders cannot be altered.' };
+    const transitionCheck = this.canTransitionStage(order, newStage, effectiveActor);
+    if (!transitionCheck.allowed) {
+      this.logAudit(
+        effectiveActor,
+        'DENIED_STAGE_TRANSITION',
+        'ORDERS',
+        order.id,
+        order.orderNumber,
+        `Attempted ${order.currentStage} -> ${newStage}: ${transitionCheck.message}`,
+        'DENIED'
+      );
+      return { success: false, message: transitionCheck.message };
     }
 
     const now = new Date().toISOString();
@@ -673,6 +1212,7 @@ class EnterpriseDataService {
   }
 
   public createPurchaseOrder(po: Omit<PurchaseOrder, 'id' | 'poNumber' | 'createdAt'>, actor: UserProfile): PurchaseOrder {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'CREATE_PO', 'PURCHASE', 'po', po.supplierName);
     const pos = this.getPurchaseOrders();
     const count = pos.length + 1;
     const poNumber = `PO-2026-${String(count).padStart(4, '0')}`;
@@ -684,7 +1224,7 @@ class EnterpriseDataService {
     };
     pos.unshift(newPO);
     this.setItem(this.K_PURCHASE_ORDERS, pos);
-    this.logAudit(actor, 'CREATE_PO', 'PURCHASE', newPO.id, poNumber, `Supplier: ${newPO.supplierName}, Grand Total: ₹${newPO.grandTotal}`);
+    this.logAudit(verifiedActor, 'CREATE_PO', 'PURCHASE', newPO.id, poNumber, `Supplier: ${newPO.supplierName}, Grand Total: ₹${newPO.grandTotal}`);
     return newPO;
   }
 
@@ -697,6 +1237,7 @@ class EnterpriseDataService {
    *    Dr. Purchases/Inventory, Dr. Input GST, Cr. Sundry Creditors
    */
   public postGoodsReceipt(grnData: Omit<GoodsReceiptNote, 'id' | 'grnNumber' | 'createdAt' | 'isPostedToStock' | 'isPostedToAccounts'>, actor: UserProfile): GoodsReceiptNote {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'POST_GRN', 'PURCHASE', 'grn', grnData.supplierName);
     const grns = this.getGoodsReceiptNotes();
     const grnCount = grns.length + 1;
     const grnNumber = `GRN-2026-${String(grnCount).padStart(4, '0')}`;
@@ -799,6 +1340,32 @@ class EnterpriseDataService {
    * Post double-entry accounting voucher with strict debits = credits check
    */
   public postJournalEntry(entry: {
+    voucherType: VoucherType;
+    date: string;
+    narration: string;
+    lines: { accountId: string; debit: number; credit: number; narration?: string; subEntityId?: string; subEntityName?: string }[];
+    actor: UserProfile;
+    referenceType?: JournalEntry['referenceType'];
+    referenceId?: string;
+    referenceNumber?: string;
+  }): { success: boolean; entry?: JournalEntry; message?: string } {
+    const authCheck = this.isActorAllowed(entry.actor, ['admin', 'distributor']);
+    if (!authCheck.allowed || !authCheck.effectiveActor) {
+      this.logAudit(
+        authCheck.effectiveActor || entry.actor,
+        'DENIED_POST_VOUCHER',
+        'ACCOUNTING',
+        'voucher',
+        entry.voucherType,
+        authCheck.message || 'Unauthorized voucher posting',
+        'DENIED'
+      );
+      return { success: false, message: authCheck.message || 'Only Administrator or Operations Manager can post manual accounting vouchers.' };
+    }
+    return this.postJournalEntryInternal({ ...entry, actor: authCheck.effectiveActor });
+  }
+
+  private postJournalEntryInternal(entry: {
     voucherType: VoucherType;
     date: string;
     narration: string;
@@ -919,6 +1486,11 @@ class EnterpriseDataService {
     financialYear: string,
     actor: UserProfile
   ): { success: boolean; message?: string } {
+    const authCheck = this.isActorAllowed(actor, ['admin']);
+    if (!authCheck.allowed || !authCheck.effectiveActor) {
+      this.logAudit(authCheck.effectiveActor || actor, 'DENIED_OPENING_BALANCES', 'ACCOUNTING', 'VR-OPEN-001', 'Opening Balances', authCheck.message || 'Unauthorized opening balance update', 'DENIED');
+      return { success: false, message: authCheck.message || 'Only an Administrator can set opening balances.' };
+    }
     let totalDebit = 0;
     let totalCredit = 0;
     const accounts = this.getAccounts();
@@ -1021,7 +1593,7 @@ class EnterpriseDataService {
     // Dr. Sundry Debtors (Total Invoice Amount)
     // Cr. Sales Revenue (Taxable Amount)
     // Cr. Output GST (GST Amount)
-    this.postJournalEntry({
+    this.postJournalEntryInternal({
       voucherType: 'SALES_VOUCHER',
       date: order.orderDate.split('T')[0],
       narration: `Credit Sale to ${order.retailerShopName} (Order: ${order.orderNumber}, Inv: ${order.invoiceNumber})`,
@@ -1066,7 +1638,7 @@ class EnterpriseDataService {
     // Dr. Purchases Aachi Stock (Taxable Amount)
     // Dr. Input Tax Credit (GST Amount)
     // Cr. Sundry Creditors (Supplier Total Amount)
-    this.postJournalEntry({
+    this.postJournalEntryInternal({
       voucherType: 'PURCHASE_VOUCHER',
       date: grn.receivedDate,
       narration: `Purchase from ${grn.supplierName} (GRN: ${grn.grnNumber}, Supplier Inv: ${grn.supplierInvoiceNumber})`,
@@ -1323,6 +1895,7 @@ class EnterpriseDataService {
     },
     actor: UserProfile
   ): BankAccount {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'ADD_BANK_ACCOUNT', 'BANK_REC', 'bank', bankData.bankName);
     const bankAccounts = this.getBankAccounts();
     const accounts = this.getAccounts();
     const bankId = `bank_${Date.now()}`;
@@ -1369,6 +1942,7 @@ class EnterpriseDataService {
   }
 
   public deleteBankAccount(bankId: string, actor: UserProfile) {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'DELETE_BANK_ACCOUNT', 'BANK_REC', bankId, bankId);
     let bankAccounts = this.getBankAccounts();
     const target = bankAccounts.find(b => b.id === bankId);
     if (!target) return;
@@ -1383,7 +1957,7 @@ class EnterpriseDataService {
       this.setItem(this.K_ACCOUNTS, accounts);
     }
 
-    this.logAudit(actor, 'DELETE_BANK_ACCOUNT', 'BANK_REC', bankId, target.bankName, `Removed bank account`);
+    this.logAudit(verifiedActor, 'DELETE_BANK_ACCOUNT', 'BANK_REC', bankId, target.bankName, `Removed bank account`);
   }
 
   public getBankStatements(): BankStatement[] {
@@ -1396,6 +1970,7 @@ class EnterpriseDataService {
     transactions: Omit<BankStatementTransaction, 'id' | 'statementId' | 'matchStatus'>[],
     actor: UserProfile
   ): BankStatement {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'IMPORT_BANK_STATEMENT', 'BANK_REC', bankAccountId, fileName);
     const bankAccounts = this.getBankAccounts();
     const bank = bankAccounts.find(b => b.id === bankAccountId);
     const statementId = `stmt_${Date.now()}`;
@@ -1464,6 +2039,7 @@ class EnterpriseDataService {
   }
 
   public recordCollectionReceipt(data: Omit<CollectionReceipt, 'id' | 'receiptNumber' | 'createdAt' | 'isPostedToLedger'>, actor: UserProfile): CollectionReceipt {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor', 'sales_rep'], 'RECORD_COLLECTION', 'CREDIT', data.retailerId, data.retailerShopName);
     const list = this.getCollectionReceipts();
     const count = list.length + 1;
     const receiptNumber = `REC-2026-${String(count).padStart(4, '0')}`;
@@ -1471,6 +2047,7 @@ class EnterpriseDataService {
 
     const receipt: CollectionReceipt = {
       ...data,
+      isVerified: verifiedActor.role === 'admin' || verifiedActor.role === 'distributor' ? data.isVerified : false,
       id: `rec_${Date.now()}`,
       receiptNumber,
       isPostedToLedger: true,
@@ -1502,7 +2079,7 @@ class EnterpriseDataService {
     // 3. Post Receipt Voucher in Accounting:
     // Dr. Cash in Hand or Bank Account
     // Cr. Sundry Debtors
-    this.postJournalEntry({
+    this.postJournalEntryInternal({
       voucherType: 'RECEIPT_VOUCHER',
       date: data.date,
       narration: `Receipt from ${data.retailerShopName} (Ref/UTR: ${data.referenceNumber})`,
@@ -1525,13 +2102,13 @@ class EnterpriseDataService {
           subEntityName: data.retailerShopName
         }
       ],
-      actor
+      actor: verifiedActor
     });
 
     list.unshift(receipt);
     this.setItem(this.K_COLLECTIONS, list);
 
-    this.logAudit(actor, 'RECORD_COLLECTION', 'CREDIT', receipt.id, receiptNumber, `Amount: ₹${data.amount}, Retailer: ${data.retailerShopName}`);
+    this.logAudit(verifiedActor, 'RECORD_COLLECTION', 'CREDIT', receipt.id, receiptNumber, `Amount: ₹${data.amount}, Retailer: ${data.retailerShopName}`);
     return receipt;
   }
 
@@ -1540,6 +2117,7 @@ class EnterpriseDataService {
   }
 
   public recordPettyExpense(data: Omit<PettyExpense, 'id' | 'expenseNumber' | 'createdAt'>, actor: UserProfile): PettyExpense {
+    const verifiedActor = this.assertAuthorizedActor(actor, ['admin', 'distributor'], 'RECORD_EXPENSE', 'ACCOUNTING', 'expense', data.paidTo);
     const list = this.getPettyExpenses();
     const count = list.length + 1;
     const expenseNumber = `EXP-2026-${String(count).padStart(4, '0')}`;
@@ -1558,7 +2136,7 @@ class EnterpriseDataService {
       data.category === 'PACKAGING_MATERIAL' ? 'acc_freight' : 'acc_rent_utilities';
 
     // Post Payment Voucher
-    this.postJournalEntry({
+    this.postJournalEntryInternal({
       voucherType: 'PAYMENT_VOUCHER',
       date: data.date,
       narration: `Expense: ${data.description} (Paid to ${data.paidTo})`,
@@ -1579,13 +2157,13 @@ class EnterpriseDataService {
           narration: `Paid for ${data.category}`
         }
       ],
-      actor
+      actor: verifiedActor
     });
 
     list.unshift(expense);
     this.setItem(this.K_EXPENSES, list);
 
-    this.logAudit(actor, 'RECORD_EXPENSE', 'ACCOUNTING', expense.id, expenseNumber, `Amount: ₹${data.amount}, Category: ${data.category}`);
+    this.logAudit(verifiedActor, 'RECORD_EXPENSE', 'ACCOUNTING', expense.id, expenseNumber, `Amount: ₹${data.amount}, Category: ${data.category}`);
     return expense;
   }
 
@@ -1729,13 +2307,20 @@ class EnterpriseDataService {
     },
     actor: UserProfile
   ): { success: boolean; voucherNumber?: string; message?: string } {
+    const authCheck = this.isActorAllowed(actor, ['admin', 'distributor']);
+    if (!authCheck.allowed || !authCheck.effectiveActor) {
+      this.logAudit(authCheck.effectiveActor || actor, 'DENIED_SUPPLIER_PAYMENT', 'PURCHASE', data.supplierId, data.supplierId, authCheck.message || 'Unauthorized supplier payment', 'DENIED');
+      return { success: false, message: authCheck.message || 'Only Administrator or Operations Manager can record supplier payments.' };
+    }
+    const verifiedActor = authCheck.effectiveActor;
+
     const suppliers = this.getSuppliers();
     const supIdx = suppliers.findIndex(s => s.id === data.supplierId);
     if (supIdx < 0) return { success: false, message: 'Supplier not found' };
 
     const supplier = suppliers[supIdx];
 
-    const voucherResult = this.postJournalEntry({
+    const voucherResult = this.postJournalEntryInternal({
       voucherType: 'PAYMENT_VOUCHER',
       date: data.date,
       narration: `Payment to ${supplier.name} (Ref: ${data.referenceNumber}) - ${data.paymentMethod}`,
@@ -1758,7 +2343,7 @@ class EnterpriseDataService {
           narration: `${data.paymentMethod} payment for supplier dues`
         }
       ],
-      actor
+      actor: verifiedActor
     });
 
     if (!voucherResult.success) {
@@ -1813,10 +2398,10 @@ class EnterpriseDataService {
   }
 
   // Record user login with audit and notification
-  public recordAuthLogin(user: UserProfile, ipAddress?: string): UserProfile {
+  public recordAuthLogin(user: UserProfile, _ipAddress?: string): UserProfile {
     const users = this.getUsers();
     const idx = users.findIndex(u => u.id === user.id);
-    const updatedUser = { ...user, lastLoginAt: new Date().toISOString() };
+    const updatedUser = sanitizeUserProfile({ ...user, lastLoginAt: new Date().toISOString() });
     if (idx >= 0) {
       users[idx] = updatedUser;
     } else {
@@ -1848,6 +2433,11 @@ class EnterpriseDataService {
   }
 
   public archiveProduct(productId: string, actor: UserProfile): { success: boolean; message: string } {
+    const authCheck = this.isActorAllowed(actor, ['admin', 'distributor']);
+    if (!authCheck.allowed || !authCheck.effectiveActor) {
+      this.logAudit(authCheck.effectiveActor || actor, 'DENIED_ARCHIVE_PRODUCT', 'CATALOGUE', productId, productId, authCheck.message || 'Unauthorized product archive attempt', 'DENIED');
+      return { success: false, message: authCheck.message || 'Access Denied: Only Administrator or Operations Manager can archive products.' };
+    }
     const products = this.getProducts();
     const idx = products.findIndex(p => p.id === productId);
     if (idx < 0) return { success: false, message: 'Product not found.' };
@@ -2343,7 +2933,7 @@ class EnterpriseDataService {
     }
 
     // 2. Retailers (Admin, Operations, Sales Rep)
-    if (userRole !== 'retailer') {
+    if (userRole === 'admin' || userRole === 'distributor' || userRole === 'sales_rep') {
       const retailers = this.getRetailers();
       for (const r of retailers) {
         if (
@@ -2393,7 +2983,7 @@ class EnterpriseDataService {
     // 4. Sales Orders
     const orders = this.getOrders();
     for (const o of orders) {
-      if (userRole === 'retailer' && o.retailerId !== retailerId) continue;
+      if (userRole === 'retailer' && (!retailerId || o.retailerId !== retailerId)) continue;
       if (
         o.orderNumber.toLowerCase().includes(q) ||
         o.retailerShopName.toLowerCase().includes(q) ||
@@ -2415,7 +3005,7 @@ class EnterpriseDataService {
     // 5. Invoices
     const invoices = this.getInvoices();
     for (const inv of invoices) {
-      if (userRole === 'retailer' && inv.retailerId !== retailerId) continue;
+      if (userRole === 'retailer' && (!retailerId || inv.retailerId !== retailerId)) continue;
       if (
         inv.invoiceNumber.toLowerCase().includes(q) ||
         inv.orderNumber.toLowerCase().includes(q) ||
@@ -2458,7 +3048,15 @@ class EnterpriseDataService {
     return results.slice(0, 15);
   }
 
-  public logAudit(actor: UserProfile, action: string, module: AuditLog['module'], entityId: string, entityName: string, details: string) {
+  public logAudit(
+    actor: UserProfile,
+    action: string,
+    module: AuditLog['module'],
+    entityId: string,
+    entityName: string,
+    details: string,
+    outcome: AuditLog['outcome'] = 'SUCCESS'
+  ) {
     const logs = this.getAuditLogs();
     const entry: AuditLog = {
       id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -2470,7 +3068,8 @@ class EnterpriseDataService {
       module,
       entityId,
       entityName,
-      details
+      details,
+      outcome
     };
     logs.unshift(entry);
     // Keep max 1000 logs

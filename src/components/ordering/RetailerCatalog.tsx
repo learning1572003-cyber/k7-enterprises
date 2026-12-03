@@ -128,7 +128,7 @@ export const RetailerCatalog: React.FC<RetailerCatalogProps> = ({ onGoToCart }) 
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
         {filteredProducts.map(prod => {
           const qty = quantities[prod.id] || 1;
           const isOutOfStock = prod.availableStock <= 0;
@@ -223,35 +223,35 @@ export const RetailerCatalog: React.FC<RetailerCatalogProps> = ({ onGoToCart }) 
                   </Button>
                 ) : (
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between bg-slate-50 border border-divider rounded p-1">
-                      <span className="text-xs text-ink-secondary pl-2 font-medium">Quantity:</span>
-                      <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 bg-slate-50 border border-divider rounded p-1.5">
+                      <span className="text-xs text-ink-secondary pl-1 font-medium shrink-0">Qty:</span>
+                      <div className="flex flex-wrap items-center justify-end gap-1 max-w-full ml-auto">
                         <button
                           type="button"
                           onClick={() => handleQtyChange(prod.id, -10, prod.availableStock)}
-                          className="w-6 h-6 rounded bg-white border border-divider flex items-center justify-center text-xs font-bold hover:bg-slate-100"
+                          className="min-w-[1.625rem] h-6 px-1 rounded bg-white border border-divider flex items-center justify-center text-[11px] font-bold hover:bg-slate-100 shrink-0"
                         >
                           -10
                         </button>
                         <button
                           type="button"
                           onClick={() => handleQtyChange(prod.id, -1, prod.availableStock)}
-                          className="w-6 h-6 rounded bg-white border border-divider flex items-center justify-center text-xs font-bold hover:bg-slate-100"
+                          className="w-6 h-6 rounded bg-white border border-divider flex items-center justify-center text-xs font-bold hover:bg-slate-100 shrink-0"
                         >
                           -
                         </button>
-                        <span className="w-10 text-center font-bold text-xs text-num">{qty}</span>
+                        <span className="w-7 text-center font-bold text-xs text-num shrink-0">{qty}</span>
                         <button
                           type="button"
                           onClick={() => handleQtyChange(prod.id, 1, prod.availableStock)}
-                          className="w-6 h-6 rounded bg-white border border-divider flex items-center justify-center text-xs font-bold hover:bg-slate-100"
+                          className="w-6 h-6 rounded bg-white border border-divider flex items-center justify-center text-xs font-bold hover:bg-slate-100 shrink-0"
                         >
                           +
                         </button>
                         <button
                           type="button"
                           onClick={() => handleQtyChange(prod.id, 10, prod.availableStock)}
-                          className="w-6 h-6 rounded bg-white border border-divider flex items-center justify-center text-xs font-bold hover:bg-slate-100"
+                          className="min-w-[1.625rem] h-6 px-1 rounded bg-white border border-divider flex items-center justify-center text-[11px] font-bold hover:bg-slate-100 shrink-0"
                         >
                           +10
                         </button>

@@ -1,11 +1,34 @@
 export type UserRole = 'admin' | 'distributor' | 'sales_rep' | 'retailer' | 'delivery';
 
+export type AccountStatus = 'PENDING' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED';
+
+export type AccountAccessState =
+  | 'ALLOWED'
+  | 'UNAUTHENTICATED'
+  | 'BLOCKED_UNVERIFIED'
+  | 'BLOCKED_PENDING'
+  | 'BLOCKED_REJECTED'
+  | 'BLOCKED_SUSPENDED';
+
 export interface UserProfile {
   id: string;
+  uid?: string;
   name: string;
+  username?: string;
   email: string;
   phone: string;
   role: UserRole;
+  status: AccountStatus;
+  emailVerified: boolean;
+  isMainAdmin?: boolean;
+  isDelegate?: boolean;
+  delegatedBy?: string;
+  delegatedAt?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  rejectedBy?: string;
+  rejectedAt?: string;
+  rejectionReason?: string;
   businessId: string;
   businessName: string;
   retailShopName?: string;
