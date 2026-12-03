@@ -382,6 +382,16 @@ async function runAuthSecurityTests() {
     functionsSrc.includes('export const deleteUserAccount = onCall'),
     'Cloud Functions exports deleteUserAccount for live Firebase Auth & Firestore removal'
   );
+  assert(
+    authService.isFunctionUnavailableError('functions/internal', 'internal [0]') &&
+      authService.isFunctionUnavailableError('functions/not-found', 'not-found [404]'),
+    'isFunctionUnavailableError detects functions/internal [0] and not-found [404] responses'
+  );
+  const friendlyInternal = authService.mapCallableFunctionError('deleteUserAccount', 'functions/internal', 'internal [0]');
+  assert(
+    !friendlyInternal.includes('internal [0]') && friendlyInternal.includes('deleteUserAccount') && friendlyInternal.includes('k7-enterprise'),
+    'mapCallableFunctionError replaces raw internal [0] with a clear diagnostic message'
+  );
 
   console.log('\n================================================================');
   console.log(`   SECURITY TEST RESULTS: ${passed} / ${total} TESTS PASSED`);

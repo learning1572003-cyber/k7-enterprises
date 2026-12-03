@@ -47,7 +47,7 @@ try {
     auth = getAuth(app);
     db = getFirestore(app);
     storage = getStorage(app);
-    functions = getFunctions(app);
+    functions = getFunctions(app, 'us-central1');
     isLiveFirebase = true;
     console.log('[K7 Enterprise] Connected to production Cloud Firestore & Firebase Auth');
   } else {

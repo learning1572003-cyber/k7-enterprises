@@ -747,6 +747,41 @@ export async function firebaseSignOut(): Promise<void> {
   }
 }
 
+export function isFunctionUnavailableError(errorCode?: string, message?: string): boolean {
+  const code = (errorCode || '').toLowerCase();
+  const msg = (message || '').toLowerCase();
+  return (
+    code.includes('not-found') ||
+    code.includes('unavailable') ||
+    code.includes('unimplemented') ||
+    code.includes('internal') ||
+    msg.includes('internal') ||
+    msg.includes('[0]') ||
+    msg.includes('[404]') ||
+    msg.includes('cors') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('not found')
+  );
+}
+
+export function mapCallableFunctionError(
+  functionName: string,
+  errorCode?: string,
+  rawMessage?: string
+): string {
+  const code = (errorCode || '').toLowerCase();
+  if (isFunctionUnavailableError(errorCode, rawMessage)) {
+    return `Cloud Function "${functionName}" is not deployed or unreachable on k7-enterprise (us-central1).`;
+  }
+  if (code.includes('permission-denied')) {
+    return 'Permission denied. Please sign out and sign back in to refresh your administrator claims.';
+  }
+  if (code.includes('unauthenticated')) {
+    return 'Your session has expired. Please sign in again.';
+  }
+  return rawMessage || `Backend call ${functionName} failed.`;
+}
+
 export async function invokeAdminAccountAction(
   functionName:
     | 'approveUserAccount'
@@ -766,26 +801,14 @@ export async function invokeAdminAccountAction(
     return (res.data as { success: boolean; message?: string }) || { success: true };
   } catch (err: any) {
     const errorCode = String(err?.code || '');
+    const rawMessage = String(err?.message || '');
+    devAuthLog('callable_function_error', { functionName, errorCode, rawMessage });
     return {
       success: false,
       errorCode,
-      message: err?.message || `Backend call ${functionName} failed.`
+      message: mapCallableFunctionError(functionName, errorCode, rawMessage)
     };
   }
-}
-
-function isFunctionUnavailableError(errorCode?: string, message?: string): boolean {
-  const code = (errorCode || '').toLowerCase();
-  const msg = (message || '').toLowerCase();
-  return (
-    code.includes('not-found') ||
-    code.includes('unavailable') ||
-    code.includes('unimplemented') ||
-    code === 'functions/internal' ||
-    msg.includes('cors') ||
-    msg.includes('failed to fetch') ||
-    msg.includes('not found')
-  );
 }
 
 async function writeGovernanceAuditAndNotification(params: {
