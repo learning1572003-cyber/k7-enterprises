@@ -358,8 +358,11 @@ async function runP0RegressionTests() {
     'DeliveryTrackerView renders clean Unicode arrows instead of raw LaTeX $\\rightarrow$'
   );
   assert(
-    appSource.includes('<LoginView />') && appSource.includes('wasAllowedRef') && appSource.includes('if (isNowAllowed && !wasAllowedRef.current)'),
-    'App.tsx syncs post-login default tab via wasAllowedRef instead of stale LoginView onSuccess closure'
+    appSource.includes('<LoginView />') &&
+      appSource.includes('wasAllowedRef') &&
+      appSource.includes('isNowAllowed && !wasAllowedRef.current') &&
+      appSource.includes('prevRoleRef.current !== activeRole'),
+    'App.tsx syncs post-login default tab via wasAllowedRef and role changes instead of stale LoginView onSuccess closure'
   );
   assert(
     headerSource.includes('min-w-0 flex-1') && headerSource.includes('shrink-0') && headerSource.includes('w-28 sm:w-44 lg:w-64 xl:w-80'),

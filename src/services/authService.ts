@@ -41,8 +41,36 @@ export function isLocalDevAuthEnabled(): boolean {
 }
 
 /**
+ * Recursively omit properties whose value is `undefined` (and `undefined` array
+ * elements) so Firestore writes never fail on unsupported `undefined` values,
+ * while preserving explicit `null`, `false`, `0`, and empty strings.
+ */
+export function stripUndefinedDeep<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+
+  if (value instanceof Date) {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value
+      .filter(item => item !== undefined)
+      .map(item => stripUndefinedDeep(item)) as unknown as T;
+  }
+
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (val === undefined) continue;
+    cleaned[key] = stripUndefinedDeep(val);
+  }
+  return cleaned as T;
+}
+
+/**
  * Normalize UserProfile fields and strip any accidental password properties
- * so credentials are never persisted to Firestore or localStorage.
+ * or `undefined` values so credentials are never persisted and Firestore writes succeed.
  */
 export function sanitizeUserProfile(raw: Partial<UserProfile> & { password?: unknown; passwordHash?: unknown }): UserProfile {
   const { password: _p, passwordHash: _ph, ...clean } = raw as any;
@@ -50,7 +78,7 @@ export function sanitizeUserProfile(raw: Partial<UserProfile> & { password?: unk
     clean.status ||
     (clean.isActive === false ? 'SUSPENDED' : 'ACTIVE');
 
-  return {
+  return stripUndefinedDeep({
     id: clean.id || clean.uid || `usr_${Date.now()}`,
     uid: clean.uid || clean.id,
     name: clean.name || 'Unnamed User',
@@ -84,7 +112,45 @@ export function sanitizeUserProfile(raw: Partial<UserProfile> & { password?: unk
     isActive: status === 'ACTIVE' && clean.isActive !== false,
     createdAt: clean.createdAt || new Date().toISOString(),
     lastLoginAt: clean.lastLoginAt
-  };
+  } as UserProfile);
+}
+
+/**
+ * Build a strictly unprivileged PENDING retailer profile for self-registration
+ * and orphaned-Auth-account profile recovery.
+ */
+export function buildPendingRegistrationProfile(params: {
+  uid: string;
+  fullName: string;
+  username?: string;
+  email: string;
+  phone?: string;
+  businessId?: string;
+  businessName?: string;
+  emailVerified?: boolean;
+  createdAt?: string;
+}): UserProfile {
+  const cleanEmail = params.email.trim().toLowerCase();
+  const cleanUsername = params.username?.trim().toLowerCase();
+  const displayName = params.fullName.trim() || cleanEmail.split('@')[0] || 'Pending User';
+
+  return sanitizeUserProfile({
+    id: params.uid,
+    uid: params.uid,
+    name: displayName,
+    username: cleanUsername || undefined,
+    email: cleanEmail,
+    phone: (params.phone || '').trim(),
+    role: 'retailer',
+    status: 'PENDING',
+    emailVerified: Boolean(params.emailVerified),
+    isMainAdmin: false,
+    isDelegate: false,
+    businessId: params.businessId || 'biz_default',
+    businessName: params.businessName || 'K7 Enterprises',
+    isActive: false,
+    createdAt: params.createdAt || new Date().toISOString()
+  });
 }
 
 export function evaluateAccountAccess(
@@ -350,6 +416,13 @@ export async function firebaseSignIn(
             devAuthLog('email_verified_sync_warning', { code: syncErr?.code || 'unknown' });
           }
         }
+      } else {
+        // Recover missing Firestore profile for previously created Firebase Auth accounts
+        // strictly as an unprivileged PENDING retailer (never grants admin/delegate privileges).
+        profile = await recoverMissingFirestoreProfile({
+          fbUser: cred.user,
+          email: cleanEmail
+        });
       }
     }
 
@@ -365,6 +438,9 @@ export async function firebaseSignIn(
     if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
       return { success: false, message: 'Invalid email or password.' };
     }
+    if (code === 'auth/configuration-not-found' || code === 'auth/operation-not-allowed') {
+      return { success: false, message: 'Firebase Email/Password authentication is not configured for this project.' };
+    }
     if (code === 'auth/too-many-requests') {
       return { success: false, message: 'Too many failed login attempts. Please try again later or reset your password.' };
     }
@@ -376,6 +452,67 @@ export async function firebaseSignIn(
     }
     return { success: false, message: err?.message || 'Firebase authentication failed.' };
   }
+}
+
+async function recoverMissingFirestoreProfile(params: {
+  fbUser: FirebaseUser;
+  email: string;
+  fullName?: string;
+  username?: string;
+  phone?: string;
+  businessId?: string;
+  businessName?: string;
+}): Promise<UserProfile> {
+  const now = new Date().toISOString();
+  const profile = buildPendingRegistrationProfile({
+    uid: params.fbUser.uid,
+    fullName: params.fullName || params.fbUser.displayName || '',
+    username: params.username,
+    email: params.fbUser.email || params.email,
+    phone: params.phone,
+    businessId: params.businessId,
+    businessName: params.businessName,
+    emailVerified: params.fbUser.emailVerified,
+    createdAt: now
+  });
+
+  if (!db) return profile;
+
+  await setDoc(doc(db, 'users', params.fbUser.uid), profile);
+  devAuthLog('firestore_user_profile_recovered', { uid: params.fbUser.uid });
+
+  try {
+    await Promise.all([
+      addDoc(collection(db, 'auditLogs'), {
+        timestamp: now,
+        userId: params.fbUser.uid,
+        userName: profile.name,
+        userRole: profile.role,
+        action: 'USER_PROFILE_RECOVERED',
+        module: 'AUTH',
+        entityId: params.fbUser.uid,
+        entityName: profile.name,
+        details: 'Recovered missing Firestore profile with default PENDING retailer status',
+        outcome: 'SUCCESS'
+      }),
+      addDoc(collection(db, 'notifications'), {
+        type: 'AUTH_USER_REGISTERED',
+        title: 'Account Profile Recovered (Pending Approval)',
+        message: `${profile.name} (${profile.email}) completed profile initialization and is awaiting approval.`,
+        timestamp: now,
+        isRead: false,
+        severity: 'info',
+        category: 'AUTH',
+        targetRole: 'admin',
+        linkToTab: 'users',
+        relatedEntityId: params.fbUser.uid
+      })
+    ]);
+  } catch (auxErr: any) {
+    devAuthLog('aux_recovery_audit_warning', { code: auxErr?.code || 'unknown' });
+  }
+
+  return profile;
 }
 
 export async function firebaseRegisterAccount(params: {
@@ -415,21 +552,15 @@ export async function firebaseRegisterAccount(params: {
     }
 
     const now = new Date().toISOString();
-    const profile: UserProfile = sanitizeUserProfile({
-      id: cred.user.uid,
+    const profile: UserProfile = buildPendingRegistrationProfile({
       uid: cred.user.uid,
-      name: params.fullName.trim(),
+      fullName: params.fullName,
       username: cleanUsername,
       email: cleanEmail,
-      phone: params.phone.trim(),
-      role: 'retailer',
-      status: 'PENDING',
+      phone: params.phone,
+      businessId: params.businessId,
+      businessName: params.businessName,
       emailVerified: false,
-      isMainAdmin: false,
-      isDelegate: false,
-      businessId: params.businessId || 'biz_default',
-      businessName: params.businessName || 'K7 Enterprises',
-      isActive: false,
       createdAt: now
     });
 
@@ -484,10 +615,51 @@ export async function firebaseRegisterAccount(params: {
     const code = err?.code || '';
     devAuthLog('firebase_register_failed', { code });
     if (code === 'auth/email-already-in-use') {
+      // Check whether this is an orphaned Auth account missing its Firestore profile
+      try {
+        await setPersistence(auth, browserSessionPersistence);
+        const existingCred = await signInWithEmailAndPassword(auth, cleanEmail, params.password);
+        await reload(existingCred.user);
+        const existingSnap = await getDoc(doc(db, 'users', existingCred.user.uid));
+        if (!existingSnap.exists()) {
+          if (params.fullName.trim() && !existingCred.user.displayName) {
+            try {
+              await updateProfile(existingCred.user, { displayName: params.fullName.trim() });
+            } catch {
+              // Best-effort profile update
+            }
+          }
+          const recoveredProfile = await recoverMissingFirestoreProfile({
+            fbUser: existingCred.user,
+            email: cleanEmail,
+            fullName: params.fullName,
+            username: cleanUsername,
+            phone: params.phone,
+            businessId: params.businessId,
+            businessName: params.businessName
+          });
+          const verifyResult = existingCred.user.emailVerified
+            ? { sent: true, message: 'Profile recovered. Email is already verified and awaiting administrator approval.' }
+            : await dispatchVerificationEmail(existingCred.user);
+
+          return {
+            success: true,
+            verificationSent: verifyResult.sent,
+            verificationError: verifyResult.sent ? undefined : verifyResult.message,
+            profile: recoveredProfile,
+            message: verifyResult.message
+          };
+        }
+      } catch {
+        // Fall through to standard duplicate-account message (never leak account state or bypass password)
+      }
       return {
         success: false,
         message: 'An account with this email address already exists. Sign in to check your status or resend your verification email.'
       };
+    }
+    if (code === 'auth/configuration-not-found' || code === 'auth/operation-not-allowed') {
+      return { success: false, message: 'Firebase Email/Password authentication is not configured for this project.' };
     }
     if (code === 'auth/weak-password') {
       return { success: false, message: 'Password does not meet security strength requirements.' };
@@ -575,20 +747,449 @@ export async function firebaseSignOut(): Promise<void> {
   }
 }
 
+export function isFunctionUnavailableError(errorCode?: string, message?: string): boolean {
+  const code = (errorCode || '').toLowerCase();
+  const msg = (message || '').toLowerCase();
+  return (
+    code.includes('not-found') ||
+    code.includes('unavailable') ||
+    code.includes('unimplemented') ||
+    code.includes('internal') ||
+    msg.includes('internal') ||
+    msg.includes('[0]') ||
+    msg.includes('[404]') ||
+    msg.includes('cors') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('not found')
+  );
+}
+
+export function mapCallableFunctionError(
+  functionName: string,
+  errorCode?: string,
+  rawMessage?: string
+): string {
+  const code = (errorCode || '').toLowerCase();
+  if (isFunctionUnavailableError(errorCode, rawMessage)) {
+    return `Cloud Function "${functionName}" is not deployed or unreachable on k7-enterprise (us-central1).`;
+  }
+  if (code.includes('permission-denied')) {
+    return 'Permission denied. Please sign out and sign back in to refresh your administrator claims.';
+  }
+  if (code.includes('unauthenticated')) {
+    return 'Your session has expired. Please sign in again.';
+  }
+  return rawMessage || `Backend call ${functionName} failed.`;
+}
+
 export async function invokeAdminAccountAction(
-  functionName: 'approveUserAccount' | 'rejectUserAccount' | 'suspendOrReactivateUser' | 'setDelegateStatus' | 'assignUserRole',
+  functionName:
+    | 'approveUserAccount'
+    | 'rejectUserAccount'
+    | 'suspendOrReactivateUser'
+    | 'setDelegateStatus'
+    | 'assignUserRole'
+    | 'deleteUserAccount',
   payload: Record<string, unknown>
-): Promise<{ success: boolean; message?: string }> {
+): Promise<{ success: boolean; message?: string; errorCode?: string }> {
   if (!isLiveFirebase || !functions) {
-    return { success: false, message: 'Cloud Functions not connected.' };
+    return { success: false, errorCode: 'functions/not-configured', message: 'Cloud Functions not connected.' };
   }
   try {
     const fn = httpsCallable(functions, functionName);
     const res = await fn(payload);
     return (res.data as { success: boolean; message?: string }) || { success: true };
   } catch (err: any) {
-    return { success: false, message: err?.message || `Backend call ${functionName} failed.` };
+    const errorCode = String(err?.code || '');
+    const rawMessage = String(err?.message || '');
+    devAuthLog('callable_function_error', { functionName, errorCode, rawMessage });
+    return {
+      success: false,
+      errorCode,
+      message: mapCallableFunctionError(functionName, errorCode, rawMessage)
+    };
   }
+}
+
+async function writeGovernanceAuditAndNotification(params: {
+  actor: UserProfile;
+  action: string;
+  targetId: string;
+  targetName: string;
+  details: string;
+  notifType: string;
+  notifTitle: string;
+  notifMessage: string;
+  severity?: 'info' | 'warning' | 'success' | 'error';
+}): Promise<void> {
+  if (!db) return;
+  const now = new Date().toISOString();
+  try {
+    await Promise.all([
+      addDoc(collection(db, 'auditLogs'), {
+        timestamp: now,
+        userId: params.actor.id,
+        userName: params.actor.name,
+        userRole: params.actor.role,
+        action: params.action,
+        module: 'AUTH',
+        entityId: params.targetId,
+        entityName: params.targetName,
+        details: params.details,
+        outcome: 'SUCCESS'
+      }),
+      addDoc(collection(db, 'notifications'), {
+        type: params.notifType,
+        title: params.notifTitle,
+        message: params.notifMessage,
+        timestamp: now,
+        isRead: false,
+        severity: params.severity || 'info',
+        category: 'AUTH',
+        targetRole: 'admin',
+        linkToTab: 'users',
+        relatedEntityId: params.targetId
+      })
+    ]);
+  } catch (err: any) {
+    devAuthLog('governance_audit_warning', { code: err?.code || 'unknown' });
+  }
+}
+
+export async function firebaseApproveUser(
+  targetUserId: string,
+  assignedRole: UserRole,
+  actor: UserProfile
+): Promise<{ success: boolean; message?: string }> {
+  if (!canApproveUsers(actor)) {
+    return { success: false, message: 'Only the Main Administrator or an authorized delegate can approve accounts.' };
+  }
+  if (targetUserId === actor.id) {
+    return { success: false, message: 'Users cannot approve their own account.' };
+  }
+  if (assignedRole === 'admin' && !isMainAdminUser(actor)) {
+    return { success: false, message: 'Only the Main Administrator can assign the Administrator role.' };
+  }
+
+  const cfRes = await invokeAdminAccountAction('approveUserAccount', { targetUserId, assignedRole });
+  if (cfRes.success || !isFunctionUnavailableError(cfRes.errorCode, cfRes.message) || !db) {
+    return cfRes;
+  }
+
+  // Fallback to Firestore governance authorized by firestore.rules when Cloud Functions are not deployed
+  try {
+    const targetRef = doc(db, 'users', targetUserId);
+    const snap = await getDoc(targetRef);
+    if (!snap.exists()) {
+      return { success: false, message: 'Target user profile not found in Firestore.' };
+    }
+    const targetData = snap.data() as Partial<UserProfile>;
+    if (!targetData.emailVerified) {
+      return { success: false, message: 'Email verification is required before an administrator can approve this account.' };
+    }
+    if (targetData.isMainAdmin && !isMainAdminUser(actor)) {
+      return { success: false, message: 'Delegates cannot modify the Main Administrator account.' };
+    }
+
+    const now = new Date().toISOString();
+    await updateDoc(targetRef, {
+      role: assignedRole,
+      status: 'ACTIVE',
+      isActive: true,
+      approvedBy: actor.id,
+      approvedAt: now,
+      rejectedBy: null,
+      rejectedAt: null,
+      rejectionReason: null
+    });
+
+    const targetName = String(targetData.name || targetData.email || targetUserId);
+    await writeGovernanceAuditAndNotification({
+      actor,
+      action: 'APPROVE_USER',
+      targetId: targetUserId,
+      targetName,
+      details: `Approved account with role ${assignedRole.toUpperCase()}`,
+      notifType: 'AUTH_USER_APPROVED',
+      notifTitle: 'Account Approved',
+      notifMessage: `${targetName} was approved as ${assignedRole.toUpperCase()} by ${actor.name}.`,
+      severity: 'success'
+    });
+
+    return { success: true, message: `Approved ${targetName} as ${assignedRole}.` };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'Failed to approve user in Firestore.' };
+  }
+}
+
+export async function firebaseRejectUser(
+  targetUserId: string,
+  reason: string,
+  actor: UserProfile
+): Promise<{ success: boolean; message?: string }> {
+  if (!canApproveUsers(actor)) {
+    return { success: false, message: 'Only the Main Administrator or an authorized delegate can reject accounts.' };
+  }
+  if (targetUserId === actor.id) {
+    return { success: false, message: 'You cannot reject your own account.' };
+  }
+
+  const cfRes = await invokeAdminAccountAction('rejectUserAccount', { targetUserId, reason });
+  if (cfRes.success || !isFunctionUnavailableError(cfRes.errorCode, cfRes.message) || !db) {
+    return cfRes;
+  }
+
+  try {
+    const targetRef = doc(db, 'users', targetUserId);
+    const snap = await getDoc(targetRef);
+    if (!snap.exists()) {
+      return { success: false, message: 'Target user profile not found.' };
+    }
+    const targetData = snap.data() as Partial<UserProfile>;
+    if (targetData.isMainAdmin) {
+      return { success: false, message: 'Cannot reject the Main Administrator account.' };
+    }
+
+    const now = new Date().toISOString();
+    const cleanReason = reason.trim() || 'Registration declined by administrator';
+    await updateDoc(targetRef, {
+      status: 'REJECTED',
+      isActive: false,
+      isDelegate: false,
+      rejectedBy: actor.id,
+      rejectedAt: now,
+      rejectionReason: cleanReason
+    });
+
+    const targetName = String(targetData.name || targetData.email || targetUserId);
+    await writeGovernanceAuditAndNotification({
+      actor,
+      action: 'REJECT_USER',
+      targetId: targetUserId,
+      targetName,
+      details: `Rejected account: ${cleanReason}`,
+      notifType: 'AUTH_USER_REJECTED',
+      notifTitle: 'Account Registration Rejected',
+      notifMessage: `${targetName}'s registration was rejected by ${actor.name}.`,
+      severity: 'warning'
+    });
+
+    return { success: true, message: `Rejected ${targetName}.` };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'Failed to reject user in Firestore.' };
+  }
+}
+
+export async function firebaseSuspendOrReactivateUser(
+  targetUserId: string,
+  suspend: boolean,
+  actor: UserProfile
+): Promise<{ success: boolean; message?: string }> {
+  if (!canApproveUsers(actor)) {
+    return { success: false, message: 'Only the Main Administrator or an authorized delegate can change account status.' };
+  }
+  if (targetUserId === actor.id) {
+    return { success: false, message: 'Users cannot suspend or deactivate their own account.' };
+  }
+
+  const cfRes = await invokeAdminAccountAction('suspendOrReactivateUser', { targetUserId, suspend });
+  if (cfRes.success || !isFunctionUnavailableError(cfRes.errorCode, cfRes.message) || !db) {
+    return cfRes;
+  }
+
+  try {
+    const targetRef = doc(db, 'users', targetUserId);
+    const snap = await getDoc(targetRef);
+    if (!snap.exists()) {
+      return { success: false, message: 'Target user profile not found.' };
+    }
+    const targetData = snap.data() as Partial<UserProfile>;
+    if (targetData.isMainAdmin) {
+      return { success: false, message: 'Cannot suspend the Main Administrator account.' };
+    }
+
+    const nextStatus: AccountStatus = suspend ? 'SUSPENDED' : 'ACTIVE';
+    if (!suspend && !targetData.emailVerified) {
+      return { success: false, message: 'Email verification is required before activating this account.' };
+    }
+
+    await updateDoc(targetRef, {
+      status: nextStatus,
+      isActive: !suspend
+    });
+
+    const targetName = String(targetData.name || targetData.email || targetUserId);
+    await writeGovernanceAuditAndNotification({
+      actor,
+      action: suspend ? 'SUSPEND_USER' : 'ACTIVATE_USER',
+      targetId: targetUserId,
+      targetName,
+      details: `Account status changed to ${nextStatus}`,
+      notifType: suspend ? 'AUTH_USER_SUSPENDED' : 'AUTH_USER_ACTIVATED',
+      notifTitle: suspend ? 'Account Suspended' : 'Account Reactivated',
+      notifMessage: `${targetName} was ${suspend ? 'suspended' : 'reactivated'} by ${actor.name}.`,
+      severity: suspend ? 'warning' : 'info'
+    });
+
+    return { success: true, message: `Account ${suspend ? 'suspended' : 'reactivated'}.` };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'Failed to update account status.' };
+  }
+}
+
+export async function firebaseSetDelegateStatus(
+  targetUserId: string,
+  isDelegate: boolean,
+  actor: UserProfile
+): Promise<{ success: boolean; message?: string }> {
+  if (!isMainAdminUser(actor)) {
+    return { success: false, message: 'Only the Main Administrator can appoint or revoke delegates.' };
+  }
+  if (targetUserId === actor.id) {
+    return { success: false, message: 'Main Administrator cannot modify their own delegate status.' };
+  }
+
+  const cfRes = await invokeAdminAccountAction('setDelegateStatus', { targetUserId, isDelegate });
+  if (cfRes.success || !isFunctionUnavailableError(cfRes.errorCode, cfRes.message) || !db) {
+    return cfRes;
+  }
+
+  try {
+    const targetRef = doc(db, 'users', targetUserId);
+    const snap = await getDoc(targetRef);
+    if (!snap.exists()) {
+      return { success: false, message: 'Target user profile not found.' };
+    }
+    const targetData = snap.data() as Partial<UserProfile>;
+    if (targetData.isMainAdmin) {
+      return { success: false, message: 'Cannot modify delegate status on the Main Administrator.' };
+    }
+    if (isDelegate && (targetData.status !== 'ACTIVE' || !targetData.isActive || !targetData.emailVerified)) {
+      return { success: false, message: 'Only verified active accounts can be appointed as delegates.' };
+    }
+
+    const nextRole: UserRole = isDelegate ? 'admin' : (targetData.role === 'admin' ? 'distributor' : (targetData.role || 'retailer'));
+    const now = new Date().toISOString();
+    await updateDoc(targetRef, {
+      role: nextRole,
+      isDelegate,
+      delegatedBy: isDelegate ? actor.id : null,
+      delegatedAt: isDelegate ? now : null
+    });
+
+    const targetName = String(targetData.name || targetData.email || targetUserId);
+    await writeGovernanceAuditAndNotification({
+      actor,
+      action: isDelegate ? 'GRANT_DELEGATE' : 'REVOKE_DELEGATE',
+      targetId: targetUserId,
+      targetName,
+      details: isDelegate ? 'Appointed as Authorized Delegate' : 'Revoked Authorized Delegate privileges',
+      notifType: isDelegate ? 'AUTH_DELEGATE_GRANTED' : 'AUTH_DELEGATE_REVOKED',
+      notifTitle: isDelegate ? 'Authorized Delegate Appointed' : 'Delegate Access Revoked',
+      notifMessage: `${targetName} ${isDelegate ? 'appointed as delegate' : 'had delegate privileges revoked'} by Main Admin ${actor.name}.`,
+      severity: 'warning'
+    });
+
+    return { success: true, message: isDelegate ? 'Delegate appointed.' : 'Delegate revoked.' };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'Failed to update delegate status.' };
+  }
+}
+
+export async function firebaseAssignUserRole(
+  targetUserId: string,
+  newRole: UserRole,
+  actor: UserProfile
+): Promise<{ success: boolean; message?: string }> {
+  if (!canApproveUsers(actor)) {
+    return { success: false, message: 'Only the Main Administrator or an authorized delegate can change roles.' };
+  }
+  if (targetUserId === actor.id) {
+    return { success: false, message: 'Users cannot modify their own designated role.' };
+  }
+  if (newRole === 'admin' && !isMainAdminUser(actor)) {
+    return { success: false, message: 'Only the Main Administrator can assign the Administrator role.' };
+  }
+
+  const cfRes = await invokeAdminAccountAction('assignUserRole', { targetUserId, newRole });
+  if (cfRes.success || !isFunctionUnavailableError(cfRes.errorCode, cfRes.message) || !db) {
+    return cfRes;
+  }
+
+  try {
+    const targetRef = doc(db, 'users', targetUserId);
+    const snap = await getDoc(targetRef);
+    if (!snap.exists()) {
+      return { success: false, message: 'Target user profile not found.' };
+    }
+    const targetData = snap.data() as Partial<UserProfile>;
+    if (targetData.isMainAdmin) {
+      return { success: false, message: 'Cannot modify the Main Administrator designated role.' };
+    }
+
+    await updateDoc(targetRef, { role: newRole });
+
+    const targetName = String(targetData.name || targetData.email || targetUserId);
+    await writeGovernanceAuditAndNotification({
+      actor,
+      action: 'CHANGE_ROLE',
+      targetId: targetUserId,
+      targetName,
+      details: `Designated role changed from ${targetData.role || 'unknown'} to ${newRole}`,
+      notifType: 'AUTH_ROLE_CHANGED',
+      notifTitle: 'Role Assignment Updated',
+      notifMessage: `${targetName}'s designated role changed to ${newRole.toUpperCase()} by ${actor.name}.`,
+      severity: 'warning'
+    });
+
+    return { success: true, message: `Updated ${targetName}'s role to ${newRole}.` };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'Failed to update designated role in Firestore.' };
+  }
+}
+
+export async function firebaseDeleteUserAccount(
+  targetUserId: string,
+  actor: UserProfile
+): Promise<{ success: boolean; message?: string }> {
+  if (!canApproveUsers(actor)) {
+    return { success: false, message: 'Only the Main Administrator or an authorized delegate can delete accounts.' };
+  }
+  if (targetUserId === actor.id) {
+    return { success: false, message: 'Users cannot delete their own account.' };
+  }
+
+  if (db) {
+    try {
+      const snap = await getDoc(doc(db, 'users', targetUserId));
+      if (snap.exists()) {
+        const targetData = snap.data() as Partial<UserProfile>;
+        if (targetData.isMainAdmin) {
+          return { success: false, message: 'The Main Administrator account cannot be deleted.' };
+        }
+        if (!isMainAdminUser(actor) && (targetData.role === 'admin' || targetData.isDelegate)) {
+          return { success: false, message: 'Only the Main Administrator can delete administrator or delegate accounts.' };
+        }
+      }
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Unable to verify target user permissions before deletion.' };
+    }
+  }
+
+  const cfRes = await invokeAdminAccountAction('deleteUserAccount', { targetUserId });
+  if (cfRes.success) {
+    return cfRes;
+  }
+
+  if (isFunctionUnavailableError(cfRes.errorCode, cfRes.message)) {
+    return {
+      success: false,
+      message:
+        'Deleting a Firebase Authentication account requires the deleteUserAccount Cloud Function to be deployed on k7-enterprise (Firebase Admin SDK).'
+    };
+  }
+
+  return cfRes;
 }
 
 export function subscribeToFirestoreUser(uid: string, onUpdate: (profile: UserProfile | null) => void): () => void {

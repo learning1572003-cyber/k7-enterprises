@@ -19,7 +19,8 @@ import {
   MailCheck,
   AlertCircle,
   Crown,
-  UserCheck
+  UserCheck,
+  Trash2
 } from 'lucide-react';
 
 export const UserManagement: React.FC = () => {
@@ -29,7 +30,10 @@ export const UserManagement: React.FC = () => {
     canApproveAccounts,
     approveUser,
     rejectUser,
+    assignUserRole,
+    toggleUserActive,
     setDelegateStatus,
+    deleteUser,
     forgotPassword
   } = useAuth();
   const { settings } = useBusiness();
@@ -44,9 +48,12 @@ export const UserManagement: React.FC = () => {
   const [isRetailerModalOpen, setIsRetailerModalOpen] = useState(false);
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [isRejectModalOpen, setIsRejectModalOpen] = useState(false);
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [targetUser, setTargetUser] = useState<UserProfile | null>(null);
   const [rejectionReason, setRejectionReason] = useState('');
   const [isResetSending, setIsResetSending] = useState(false);
+  const [isDeletingUser, setIsDeletingUser] = useState(false);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [approvalRoles, setApprovalRoles] = useState<Record<string, UserRole>>({});
 
   // Form states
@@ -99,13 +106,24 @@ export const UserManagement: React.FC = () => {
     );
   }
 
-  const handleSaveUser = (e: React.FormEvent) => {
+  const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionBanner(null);
 
     if (!userFormData.name || !userFormData.phone) {
       setActionBanner({ type: 'error', message: 'Please enter Name and Phone number.' });
       return;
+    }
+
+    const existingUser = userFormData.id ? users.find(u => u.id === userFormData.id) : undefined;
+    const nextRole = (userFormData.role as UserRole) || 'sales_rep';
+
+    if (existingUser && existingUser.role !== nextRole) {
+      const roleRes = await assignUserRole(existingUser.id, nextRole);
+      if (!roleRes.success) {
+        setActionBanner({ type: 'error', message: roleRes.message || 'Unable to update designated role.' });
+        return;
+      }
     }
 
     const newUser: UserProfile = {
@@ -115,7 +133,7 @@ export const UserManagement: React.FC = () => {
       username: userFormData.username?.trim().toLowerCase(),
       email: (userFormData.email || `${userFormData.phone.replace(/\s+/g, '')}@k7enterprise.in`).trim().toLowerCase(),
       phone: userFormData.phone.trim(),
-      role: (userFormData.role as UserRole) || 'sales_rep',
+      role: nextRole,
       status: userFormData.status || (userFormData.isActive === false ? 'SUSPENDED' : 'ACTIVE'),
       emailVerified: userFormData.emailVerified ?? true,
       isMainAdmin: userFormData.isMainAdmin ?? false,
@@ -143,7 +161,13 @@ export const UserManagement: React.FC = () => {
       emailVerified: true,
       isActive: true
     });
-    setActionBanner({ type: 'success', message: `Account for ${newUser.name} saved.` });
+    setActionBanner({
+      type: 'success',
+      message:
+        existingUser && existingUser.role !== nextRole
+          ? `Updated ${newUser.name}'s designated role to ${nextRole.toUpperCase().replace('_', ' ')}.`
+          : `Account for ${newUser.name} saved.`
+    });
   };
 
   const handleSaveRetailer = (e: React.FormEvent) => {
@@ -184,7 +208,7 @@ export const UserManagement: React.FC = () => {
     setRetailerFormData(emptyRetailerForm());
   };
 
-  const handleToggleUserActive = (user: UserProfile) => {
+  const handleToggleUserActive = async (user: UserProfile) => {
     setActionBanner(null);
     if (user.id === currentUser.id) {
       setActionBanner({ type: 'error', message: 'You cannot suspend or deactivate your own account.' });
@@ -195,23 +219,54 @@ export const UserManagement: React.FC = () => {
       return;
     }
     const nextActive = !user.isActive;
-    const res = dataService.saveUser(
-      { ...user, isActive: nextActive, status: nextActive ? 'ACTIVE' : 'SUSPENDED' },
-      currentUser
-    );
-    if (!res.success) {
-      setActionBanner({ type: 'error', message: res.message || 'Action denied.' });
+    setBusyUserId(user.id);
+    try {
+      const res = await toggleUserActive(user.id, nextActive);
+      setActionBanner({
+        type: res.success ? 'success' : 'error',
+        message: res.message || (res.success ? `Account ${nextActive ? 'activated' : 'suspended'}.` : 'Action denied.')
+      });
+    } finally {
+      setBusyUserId(null);
     }
   };
 
   const handleApprovePending = async (user: UserProfile) => {
     setActionBanner(null);
+    if (user.id === currentUser.id) {
+      setActionBanner({ type: 'error', message: 'You cannot approve your own account.' });
+      return;
+    }
     const chosenRole = approvalRoles[user.id] || user.role || 'retailer';
-    const res = await approveUser(user.id, chosenRole);
-    setActionBanner({
-      type: res.success ? 'success' : 'error',
-      message: res.message || (res.success ? `Approved ${user.name} as ${chosenRole}.` : 'Approval failed.')
-    });
+    setBusyUserId(user.id);
+    try {
+      const res = await approveUser(user.id, chosenRole);
+      setActionBanner({
+        type: res.success ? 'success' : 'error',
+        message: res.message || (res.success ? `Approved ${user.name} as ${chosenRole}.` : 'Approval failed.')
+      });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!targetUser) return;
+    setActionBanner(null);
+    setIsDeletingUser(true);
+    try {
+      const res = await deleteUser(targetUser.id);
+      setActionBanner({
+        type: res.success ? 'success' : 'error',
+        message: res.message || (res.success ? `Deleted account ${targetUser.name}.` : 'Failed to delete account.')
+      });
+      if (res.success) {
+        setIsDeleteModalOpen(false);
+        setTargetUser(null);
+      }
+    } finally {
+      setIsDeletingUser(false);
+    }
   };
 
   const handleConfirmReject = async (e: React.FormEvent) => {
@@ -574,6 +629,23 @@ export const UserManagement: React.FC = () => {
                           </div>
                         </td>
                         <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                          {!isSelf && !user.isMainAdmin && user.status === 'PENDING' && (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              icon={CheckCircle2}
+                              disabled={!user.emailVerified || busyUserId === user.id}
+                              isLoading={busyUserId === user.id}
+                              onClick={() => handleApprovePending(user)}
+                              title={
+                                !user.emailVerified
+                                  ? 'Email verification is required before approval'
+                                  : `Approve and activate ${user.name} (${user.role})`
+                              }
+                            >
+                              Approve
+                            </Button>
+                          )}
                           {isMainAdmin && !user.isMainAdmin && user.status === 'ACTIVE' && user.emailVerified && (
                             <button
                               type="button"
@@ -586,6 +658,7 @@ export const UserManagement: React.FC = () => {
                           {!isSelf && !user.isMainAdmin && (user.status === 'ACTIVE' || user.status === 'SUSPENDED') && (
                             <button
                               type="button"
+                              disabled={busyUserId === user.id}
                               onClick={() => handleToggleUserActive(user)}
                               className={`text-xs font-semibold hover:underline ${
                                 user.isActive ? 'text-rose-700' : 'text-emerald-700'
@@ -614,6 +687,20 @@ export const UserManagement: React.FC = () => {
                               className="text-xs text-brand hover:underline font-semibold"
                             >
                               Edit
+                            </button>
+                          )}
+                          {!isSelf && !user.isMainAdmin && (isMainAdmin || (user.role !== 'admin' && !user.isDelegate)) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTargetUser(user);
+                                setIsDeleteModalOpen(true);
+                              }}
+                              className="inline-flex items-center gap-1 text-xs text-rose-700 hover:underline font-semibold"
+                              title="Permanently delete Firebase Auth user and Firestore profile"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
                             </button>
                           )}
                         </td>
@@ -993,6 +1080,40 @@ export const UserManagement: React.FC = () => {
               onClick={handleSendResetLink}
             >
               Send Reset Link
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Delete Account Confirmation Modal */}
+      <Modal
+        isOpen={isDeleteModalOpen}
+        onClose={() => {
+          if (!isDeletingUser) setIsDeleteModalOpen(false);
+        }}
+        title="Confirm Account Deletion"
+        subtitle={`Permanently remove ${targetUser?.name || ''}`}
+      >
+        <div className="space-y-4 text-xs text-ink-primary">
+          <div className="p-3 bg-rose-50 border border-rose-200 rounded text-rose-900 space-y-1">
+            <p className="font-bold">This action cannot be undone.</p>
+            <p>
+              Deleting this account removes the Firebase Authentication login and Firestore user profile for{' '}
+              <span className="font-mono font-semibold">{targetUser?.email}</span>, and records the deletion in audit logs.
+            </p>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" size="sm" disabled={isDeletingUser} onClick={() => setIsDeleteModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              icon={Trash2}
+              isLoading={isDeletingUser}
+              onClick={handleConfirmDelete}
+            >
+              Confirm Delete
             </Button>
           </div>
         </div>

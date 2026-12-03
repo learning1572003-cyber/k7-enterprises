@@ -260,6 +260,225 @@ async function runAuthSecurityTests() {
   assert(firebaseConfig.authDomain === 'k7-enterprise.firebaseapp.com', 'Firebase config targets k7-enterprise Auth domain');
   assert(!isLiveFirebase, 'Headless Node test runner stays in offline test mode without explicit Node VITE_FIREBASE_API_KEY');
 
+  // 8. Firestore Undefined Field Hygiene & Missing Profile Recovery Checks
+  console.log('\n--- 8. Firestore Undefined Field Hygiene & Profile Recovery ---');
+  const rawPendingProfile = authService.buildPendingRegistrationProfile({
+    uid: 'uid_reg_01',
+    fullName: 'Fresh Retailer',
+    username: 'fresh_retailer',
+    email: 'fresh.retailer@example.com',
+    phone: '9876500001',
+    businessId: 'biz_default',
+    businessName: 'K7 Enterprises'
+  });
+
+  const hasAnyUndefinedDeep = (val: unknown): boolean => {
+    if (val === undefined) return true;
+    if (val === null || typeof val !== 'object') return false;
+    if (Array.isArray(val)) return val.some(item => hasAnyUndefinedDeep(item));
+    return Object.values(val as Record<string, unknown>).some(v => hasAnyUndefinedDeep(v));
+  };
+
+  assert(!hasAnyUndefinedDeep(rawPendingProfile), 'Pending registration Firestore payload contains zero undefined values');
+  assert(!('delegatedBy' in rawPendingProfile) && !('approvedBy' in rawPendingProfile), 'Optional undefined fields (delegatedBy, approvedBy) are omitted from payload');
+  assert(rawPendingProfile.role === 'retailer' && rawPendingProfile.status === 'PENDING', 'New registration profile retains retailer role and PENDING approval status');
+  assert(rawPendingProfile.isMainAdmin === false && rawPendingProfile.isDelegate === false && rawPendingProfile.isActive === false, 'New registration profile cannot self-assign admin/delegate or active status');
+  assert(
+    Boolean(rawPendingProfile.id && rawPendingProfile.uid && rawPendingProfile.name && rawPendingProfile.email && rawPendingProfile.createdAt),
+    'Valid registration profile preserves all required fields'
+  );
+
+  const nestedSample = authService.stripUndefinedDeep({
+    a: 1,
+    b: undefined,
+    explicitNull: null,
+    nested: { keep: 'ok', drop: undefined, innerNull: null },
+    list: [1, undefined, { x: 'y', z: undefined }]
+  });
+  assert(!('b' in nestedSample) && !('drop' in nestedSample.nested), 'stripUndefinedDeep removes top-level and nested undefined fields');
+  assert(nestedSample.explicitNull === null && nestedSample.nested.innerNull === null, 'stripUndefinedDeep preserves explicit null values');
+  assert(Array.isArray(nestedSample.list) && nestedSample.list.length === 2 && !hasAnyUndefinedDeep(nestedSample), 'stripUndefinedDeep filters undefined array items and nested object fields');
+
+  const recoveredProfile = authService.buildPendingRegistrationProfile({
+    uid: 'uid_orphan_01',
+    fullName: '',
+    email: 'orphan.user@example.com',
+    emailVerified: false
+  });
+  assert(
+    recoveredProfile.role === 'retailer' &&
+      recoveredProfile.status === 'PENDING' &&
+      !recoveredProfile.isMainAdmin &&
+      !recoveredProfile.isDelegate &&
+      !recoveredProfile.isActive &&
+      !hasAnyUndefinedDeep(recoveredProfile),
+    'Recovered orphaned Auth profile preserves PENDING retailer defaults and has zero undefined values'
+  );
+
+  // 9. User Management Approve & Delete Governance Tests
+  console.log('\n--- 9. User Management Approve & Delete Governance ---');
+  // Ensure opsUser is an active Authorized Delegate for governance tests
+  dataService.setUserDelegateStatus(opsUser.id, true, mainAdmin);
+  const activeDelegate = dataService.getUsers().find(u => u.id === opsUser.id)!;
+
+  const pendingSales = authService.buildPendingRegistrationProfile({
+    uid: 'usr_pending_sales_gov',
+    fullName: 'Pending Sales Applicant',
+    username: 'pending_sales_gov',
+    email: 'pending.sales.gov@example.com',
+    phone: '9876500009',
+    emailVerified: true
+  });
+  pendingSales.role = 'sales_rep';
+  dataService.saveUser(pendingSales, mainAdmin);
+
+  // Delegate approves verified pending sales applicant preserving assigned role
+  const delegateApproveSales = dataService.approveUserAccount(pendingSales.id, pendingSales.role, activeDelegate);
+  assert(
+    delegateApproveSales.success &&
+      delegateApproveSales.user?.status === 'ACTIVE' &&
+      delegateApproveSales.user?.isActive === true &&
+      delegateApproveSales.user?.role === 'sales_rep',
+    'Authorized delegate approval activates PENDING account to ACTIVE while preserving assigned role'
+  );
+
+  // Self-approval & self-deletion are strictly blocked
+  const selfApprove = dataService.approveUserAccount(mainAdmin.id, 'admin', mainAdmin);
+  assert(!selfApprove.success, 'Users cannot approve their own account');
+  const selfDelete = dataService.deleteUserAccount(mainAdmin.id, mainAdmin);
+  assert(!selfDelete.success, 'Users cannot delete their own account');
+
+  // Delegate cannot delete Main Administrator or other admin/delegate accounts
+  const delegateDeleteMainAdmin = dataService.deleteUserAccount(mainAdmin.id, activeDelegate);
+  assert(!delegateDeleteMainAdmin.success, 'Delegates cannot delete the Main Administrator account');
+
+  const delegateDeleteAdmin = dataService.deleteUserAccount(activeDelegate.id, activeDelegate);
+  assert(!delegateDeleteAdmin.success, 'Delegates cannot delete themselves or admin accounts');
+
+  // Non-privileged role cannot delete accounts
+  const salesDeleteAttempt = dataService.deleteUserAccount(pendingSales.id, salesUser);
+  assert(!salesDeleteAttempt.success, 'Non-privileged roles cannot delete accounts');
+
+  // Main Admin / Delegate can delete eligible non-admin account and record audit log
+  const deleteEligibleRes = dataService.deleteUserAccount(pendingSales.id, activeDelegate);
+  assert(
+    deleteEligibleRes.success && !dataService.getUsers().some(u => u.id === pendingSales.id),
+    'Authorized delete removes target user profile'
+  );
+  assert(
+    dataService.getAuditLogs().some(a => a.action === 'DELETE_USER' && a.entityId === pendingSales.id && a.outcome === 'SUCCESS'),
+    'Account deletion is recorded in auditLogs'
+  );
+
+  const userMgmtSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/admin/UserManagement.tsx'), 'utf-8');
+  const functionsSrc = fs.readFileSync(path.resolve(process.cwd(), 'functions/src/index.ts'), 'utf-8');
+  assert(
+    userMgmtSrc.includes('handleApprovePending') &&
+      userMgmtSrc.includes('Confirm Account Deletion') &&
+      userMgmtSrc.includes('!isSelf && !user.isMainAdmin && user.status === \'PENDING\''),
+    'UserManagement renders visible Approve and Delete actions with confirmation and self/main-admin guards'
+  );
+  assert(
+    functionsSrc.includes('export const deleteUserAccount = onCall'),
+    'Cloud Functions exports deleteUserAccount for live Firebase Auth & Firestore removal'
+  );
+  assert(
+    authService.isFunctionUnavailableError('functions/internal', 'internal [0]') &&
+      authService.isFunctionUnavailableError('functions/not-found', 'not-found [404]'),
+    'isFunctionUnavailableError detects functions/internal [0] and not-found [404] responses'
+  );
+  const friendlyInternal = authService.mapCallableFunctionError('deleteUserAccount', 'functions/internal', 'internal [0]');
+  assert(
+    !friendlyInternal.includes('internal [0]') && friendlyInternal.includes('deleteUserAccount') && friendlyInternal.includes('k7-enterprise'),
+    'mapCallableFunctionError replaces raw internal [0] with a clear diagnostic message'
+  );
+
+  // 10. Non-Cascading Deletion & Immediate Designated Role Switching Checks
+  console.log('\n--- 10. Non-Cascading Deletion & Immediate Designated Role Switching ---');
+  const disposableRep = authService.buildPendingRegistrationProfile({
+    uid: 'usr_disposable_rep_10',
+    fullName: 'Disposable Rep',
+    username: 'disposable_rep_10',
+    email: 'disposable.rep.10@example.com',
+    phone: '9876500010',
+    emailVerified: true
+  });
+  disposableRep.role = 'sales_rep';
+  disposableRep.status = 'ACTIVE';
+  disposableRep.isActive = true;
+  dataService.saveUser(disposableRep, mainAdmin);
+
+  // Create a retailer assigned to this rep & verify business data survives user deletion
+  dataService.saveRetailer(
+    {
+      id: 'ret_keep_01',
+      shopName: 'K7 Test Retail Store',
+      ownerName: 'Ramesh',
+      phone: '9876500099',
+      address: '10 Main Rd',
+      area: 'Market',
+      city: 'Thoothukudi',
+      pincode: '628001',
+      priceTier: 'wholesale',
+      creditLimit: 50000,
+      creditDays: 15,
+      outstandingBalance: 1000,
+      assignedSalesRepId: disposableRep.id,
+      assignedSalesRepName: disposableRep.name,
+      isActive: true
+    },
+    mainAdmin
+  );
+
+  const deleteWithRetailerRes = dataService.deleteUserAccount(disposableRep.id, mainAdmin);
+  const keptRetailer = dataService.getRetailers().find(r => r.id === 'ret_keep_01');
+  assert(
+    deleteWithRetailerRes.success &&
+      Boolean(keptRetailer) &&
+      keptRetailer?.assignedSalesRepId === undefined,
+    'User deletion safely clears active retailer assignment while preserving business records'
+  );
+
+  // Designated role transitions: distributor -> delivery -> retailer -> sales_rep
+  const roleTarget = authService.buildPendingRegistrationProfile({
+    uid: 'usr_role_switch_10',
+    fullName: 'Role Switch Staff',
+    username: 'role_switch_10',
+    email: 'role.switch.10@example.com',
+    phone: '9876500011',
+    emailVerified: true
+  });
+  roleTarget.role = 'distributor';
+  roleTarget.status = 'ACTIVE';
+  roleTarget.isActive = true;
+  dataService.saveUser(roleTarget, mainAdmin);
+
+  const toDelivery = dataService.assignUserRole(roleTarget.id, 'delivery', mainAdmin);
+  const toRetailer = dataService.assignUserRole(roleTarget.id, 'retailer', mainAdmin);
+  const toSales = dataService.assignUserRole(roleTarget.id, 'sales_rep', mainAdmin);
+  assert(
+    toDelivery.success &&
+      toDelivery.user?.role === 'delivery' &&
+      toRetailer.success &&
+      toRetailer.user?.role === 'retailer' &&
+      toSales.success &&
+      toSales.user?.role === 'sales_rep',
+    'Designated role transitions (distributor -> delivery -> retailer -> sales_rep) update immediately'
+  );
+
+  const selfDesignatedRoleChange = dataService.assignUserRole(mainAdmin.id, 'retailer', mainAdmin);
+  const unauthorizedDesignatedRoleChange = dataService.assignUserRole(roleTarget.id, 'admin', salesUser);
+  assert(!selfDesignatedRoleChange.success && !unauthorizedDesignatedRoleChange.success, 'Self role changes and unauthorized role changes are blocked');
+
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
+  const authCtxSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/context/AuthContext.tsx'), 'utf-8');
+  assert(
+    appSrc.includes('prevRoleRef.current !== activeRole') &&
+      authCtxSrc.includes('fbUser.getIdToken(true)') &&
+      authCtxSrc.includes('hadProfileForUid === fbUser.uid'),
+    'App.tsx and AuthContext.tsx reset views, refresh ID tokens, and revoke deleted sessions immediately'
+  );
+
   console.log('\n================================================================');
   console.log(`   SECURITY TEST RESULTS: ${passed} / ${total} TESTS PASSED`);
   console.log('================================================================\n');

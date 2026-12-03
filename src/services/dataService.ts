@@ -582,6 +582,130 @@ class EnterpriseDataService {
     return { success: true, user: rejected };
   }
 
+  public deleteUserAccount(
+    targetUserId: string,
+    actor: UserProfile
+  ): { success: boolean; message?: string } {
+    if (!canApproveUsers(actor)) {
+      this.logAudit(actor, 'DENIED_DELETE_USER', 'AUTH', targetUserId, targetUserId, 'Unauthorized account deletion attempt', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator or an authorized delegate can delete accounts.' };
+    }
+    if (targetUserId === actor.id) {
+      this.logAudit(actor, 'DENIED_SELF_DELETE', 'AUTH', targetUserId, actor.name, 'Blocked self-deletion attempt', 'DENIED');
+      return { success: false, message: 'Users cannot delete their own account.' };
+    }
+
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === targetUserId);
+    if (idx < 0) return { success: false, message: 'Target user not found.' };
+
+    const target = users[idx];
+    if (target.isMainAdmin) {
+      this.logAudit(actor, 'DENIED_MAIN_ADMIN_DELETE', 'AUTH', target.id, target.name, 'Blocked attempt to delete Main Administrator', 'DENIED');
+      return { success: false, message: 'The Main Administrator account cannot be deleted.' };
+    }
+    if (!isMainAdminUser(actor) && (target.role === 'admin' || target.isDelegate)) {
+      this.logAudit(actor, 'DENIED_ADMIN_DELETE', 'AUTH', target.id, target.name, 'Delegate attempted to delete administrator or delegate account', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator can delete administrator or delegate accounts.' };
+    }
+
+    const remaining = users.filter(u => u.id !== targetUserId);
+    this.setItem(this.K_USERS, remaining);
+
+    // Safely clear active staff assignments on retailers without deleting historical business records
+    const retailers = this.getRetailers();
+    let retailersChanged = false;
+    const updatedRetailers = retailers.map(ret => {
+      if (ret.assignedSalesRepId === targetUserId) {
+        retailersChanged = true;
+        return { ...ret, assignedSalesRepId: undefined, assignedSalesRepName: undefined };
+      }
+      return ret;
+    });
+    if (retailersChanged) {
+      this.setItem(this.K_RETAILERS, updatedRetailers);
+    }
+
+    this.logAudit(
+      actor,
+      'DELETE_USER',
+      'AUTH',
+      target.id,
+      target.name,
+      `Deleted user account ${target.name} (${target.email})`
+    );
+
+    this.addNotification({
+      type: 'AUTH_USER_DELETED',
+      title: 'User Account Deleted',
+      message: `${target.name} (${target.email}) was deleted by ${actor.name}.`,
+      severity: 'warning',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: target.id
+    });
+
+    return { success: true, message: `Deleted account ${target.name}.` };
+  }
+
+  public assignUserRole(
+    targetUserId: string,
+    newRole: UserRole,
+    actor: UserProfile
+  ): { success: boolean; user?: UserProfile; message?: string } {
+    if (!canApproveUsers(actor)) {
+      this.logAudit(actor, 'DENIED_ROLE_CHANGE', 'AUTH', targetUserId, targetUserId, 'Unauthorized role assignment attempt', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator or an authorized delegate can change roles.' };
+    }
+    if (targetUserId === actor.id) {
+      this.logAudit(actor, 'DENIED_SELF_ROLE_CHANGE', 'AUTH', targetUserId, actor.name, 'Blocked self role modification attempt', 'DENIED');
+      return { success: false, message: 'Users cannot modify their own designated role.' };
+    }
+
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === targetUserId);
+    if (idx < 0) return { success: false, message: 'Target user not found.' };
+
+    const target = users[idx];
+    if (target.isMainAdmin) {
+      return { success: false, message: 'Cannot modify the Main Administrator designated role.' };
+    }
+    if (newRole === 'admin' && !isMainAdminUser(actor)) {
+      this.logAudit(actor, 'DENIED_ADMIN_ASSIGNMENT', 'AUTH', target.id, target.name, 'Delegate attempted to assign Administrator role', 'DENIED');
+      return { success: false, message: 'Only the Main Administrator can assign the Administrator role.' };
+    }
+
+    const updated = sanitizeUserProfile({
+      ...target,
+      role: newRole
+    });
+    users[idx] = updated;
+    this.setItem(this.K_USERS, users);
+
+    this.logAudit(
+      actor,
+      'CHANGE_ROLE',
+      'AUTH',
+      updated.id,
+      updated.name,
+      `Designated role changed from ${target.role} to ${newRole}`
+    );
+
+    this.addNotification({
+      type: 'AUTH_ROLE_CHANGED',
+      title: 'Role Assignment Updated',
+      message: `${updated.name}'s designated role changed to ${newRole.toUpperCase()} by ${actor.name}.`,
+      severity: 'warning',
+      category: 'AUTH',
+      targetRole: 'admin',
+      linkToTab: 'users',
+      relatedEntityId: updated.id
+    });
+
+    return { success: true, user: updated, message: `Updated ${updated.name}'s role to ${newRole}.` };
+  }
+
   public setUserDelegateStatus(
     targetUserId: string,
     isDelegate: boolean,

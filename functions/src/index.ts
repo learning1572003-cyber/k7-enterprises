@@ -383,3 +383,75 @@ export const assignUserRole = onCall(async request => {
 
   return { success: true, message: `Role updated to ${newRole}.` };
 });
+
+export const deleteUserAccount = onCall(async request => {
+  const actor = await requireApprover(request.auth?.uid);
+  const { targetUserId } = (request.data || {}) as {
+    targetUserId?: string;
+  };
+
+  if (!targetUserId) {
+    throw new HttpsError('invalid-argument', 'targetUserId is required.');
+  }
+  if (targetUserId === actor.uid) {
+    throw new HttpsError('permission-denied', 'Users cannot delete their own account.');
+  }
+
+  const targetSnap = await db.collection('users').doc(targetUserId).get();
+  const targetData = targetSnap.exists ? targetSnap.data()! : null;
+
+  if (targetData?.isMainAdmin === true) {
+    throw new HttpsError('permission-denied', 'Cannot delete the Main Administrator account.');
+  }
+  if (!actor.isMainAdmin && (targetData?.role === 'admin' || targetData?.isDelegate === true)) {
+    throw new HttpsError('permission-denied', 'Only the Main Administrator can delete administrator or delegate accounts.');
+  }
+
+  try {
+    await adminAuth.revokeRefreshTokens(targetUserId);
+  } catch (err: any) {
+    if (err?.code !== 'auth/user-not-found') {
+      // Best-effort token revocation before deletion
+    }
+  }
+
+  try {
+    await adminAuth.deleteUser(targetUserId);
+  } catch (err: any) {
+    if (err?.code !== 'auth/user-not-found') {
+      throw new HttpsError('internal', err?.message || 'Failed to delete Firebase Authentication user.');
+    }
+  }
+
+  // Safely clear active staff assignments on retailers without touching historical orders, invoices, or ledgers
+  const assignedRetailers = await db.collection('retailers').where('assignedSalesRepId', '==', targetUserId).get();
+  if (!assignedRetailers.empty) {
+    const batch = db.batch();
+    assignedRetailers.docs.forEach(retDoc => {
+      batch.update(retDoc.ref, {
+        assignedSalesRepId: null,
+        assignedSalesRepName: null
+      });
+    });
+    await batch.commit();
+  }
+
+  if (targetSnap.exists) {
+    await db.collection('users').doc(targetUserId).delete();
+  }
+
+  const targetName = String(targetData?.name || targetData?.email || targetUserId);
+  await appendAuditAndNotification({
+    actor,
+    action: 'DELETE_USER',
+    targetUid: targetUserId,
+    targetName,
+    details: `Deleted Firebase Auth account and Firestore profile for ${targetName} (${targetData?.email || targetUserId})`,
+    notifType: 'AUTH_USER_DELETED',
+    notifTitle: 'User Account Deleted',
+    notifMessage: `${targetName} was permanently deleted by ${actor.name}.`,
+    severity: 'warning'
+  });
+
+  return { success: true, message: `Deleted account ${targetName} from Firebase Authentication and Firestore.` };
+});
