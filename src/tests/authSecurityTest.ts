@@ -254,6 +254,12 @@ async function runAuthSecurityTests() {
   assert(loginViewSrc.includes('useState(false)'), 'LoginView defaults Keep me signed in (rememberMe) to false');
   assert(authService.buildVerificationActionCodeSettings() === undefined, 'buildVerificationActionCodeSettings safely returns undefined outside browser');
 
+  const { firebaseConfig, isLiveFirebase } = await import('../services/firebase');
+  assert(firebaseConfig.projectId === 'k7-enterprise', 'Firebase config targets k7-enterprise project');
+  assert(firebaseConfig.storageBucket === 'k7-enterprise.firebasestorage.app', 'Firebase config targets k7-enterprise Storage bucket');
+  assert(firebaseConfig.authDomain === 'k7-enterprise.firebaseapp.com', 'Firebase config targets k7-enterprise Auth domain');
+  assert(!isLiveFirebase, 'Headless Node test runner stays in offline test mode without explicit Node VITE_FIREBASE_API_KEY');
+
   console.log('\n================================================================');
   console.log(`   SECURITY TEST RESULTS: ${passed} / ${total} TESTS PASSED`);
   console.log('================================================================\n');
