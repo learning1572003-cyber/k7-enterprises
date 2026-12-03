@@ -408,11 +408,32 @@ export const deleteUserAccount = onCall(async request => {
   }
 
   try {
+    await adminAuth.revokeRefreshTokens(targetUserId);
+  } catch (err: any) {
+    if (err?.code !== 'auth/user-not-found') {
+      // Best-effort token revocation before deletion
+    }
+  }
+
+  try {
     await adminAuth.deleteUser(targetUserId);
   } catch (err: any) {
     if (err?.code !== 'auth/user-not-found') {
       throw new HttpsError('internal', err?.message || 'Failed to delete Firebase Authentication user.');
     }
+  }
+
+  // Safely clear active staff assignments on retailers without touching historical orders, invoices, or ledgers
+  const assignedRetailers = await db.collection('retailers').where('assignedSalesRepId', '==', targetUserId).get();
+  if (!assignedRetailers.empty) {
+    const batch = db.batch();
+    assignedRetailers.docs.forEach(retDoc => {
+      batch.update(retDoc.ref, {
+        assignedSalesRepId: null,
+        assignedSalesRepName: null
+      });
+    });
+    await batch.commit();
   }
 
   if (targetSnap.exists) {

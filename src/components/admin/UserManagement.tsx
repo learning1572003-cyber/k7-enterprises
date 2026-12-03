@@ -30,6 +30,7 @@ export const UserManagement: React.FC = () => {
     canApproveAccounts,
     approveUser,
     rejectUser,
+    assignUserRole,
     toggleUserActive,
     setDelegateStatus,
     deleteUser,
@@ -105,13 +106,24 @@ export const UserManagement: React.FC = () => {
     );
   }
 
-  const handleSaveUser = (e: React.FormEvent) => {
+  const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionBanner(null);
 
     if (!userFormData.name || !userFormData.phone) {
       setActionBanner({ type: 'error', message: 'Please enter Name and Phone number.' });
       return;
+    }
+
+    const existingUser = userFormData.id ? users.find(u => u.id === userFormData.id) : undefined;
+    const nextRole = (userFormData.role as UserRole) || 'sales_rep';
+
+    if (existingUser && existingUser.role !== nextRole) {
+      const roleRes = await assignUserRole(existingUser.id, nextRole);
+      if (!roleRes.success) {
+        setActionBanner({ type: 'error', message: roleRes.message || 'Unable to update designated role.' });
+        return;
+      }
     }
 
     const newUser: UserProfile = {
@@ -121,7 +133,7 @@ export const UserManagement: React.FC = () => {
       username: userFormData.username?.trim().toLowerCase(),
       email: (userFormData.email || `${userFormData.phone.replace(/\s+/g, '')}@k7enterprise.in`).trim().toLowerCase(),
       phone: userFormData.phone.trim(),
-      role: (userFormData.role as UserRole) || 'sales_rep',
+      role: nextRole,
       status: userFormData.status || (userFormData.isActive === false ? 'SUSPENDED' : 'ACTIVE'),
       emailVerified: userFormData.emailVerified ?? true,
       isMainAdmin: userFormData.isMainAdmin ?? false,
@@ -149,7 +161,13 @@ export const UserManagement: React.FC = () => {
       emailVerified: true,
       isActive: true
     });
-    setActionBanner({ type: 'success', message: `Account for ${newUser.name} saved.` });
+    setActionBanner({
+      type: 'success',
+      message:
+        existingUser && existingUser.role !== nextRole
+          ? `Updated ${newUser.name}'s designated role to ${nextRole.toUpperCase().replace('_', ' ')}.`
+          : `Account for ${newUser.name} saved.`
+    });
   };
 
   const handleSaveRetailer = (e: React.FormEvent) => {

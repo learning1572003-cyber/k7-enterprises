@@ -7,6 +7,7 @@ import {
   canManageDelegates,
   evaluateAccountAccess,
   firebaseApproveUser,
+  firebaseAssignUserRole,
   firebaseDeleteUserAccount,
   firebaseRefreshVerification,
   firebaseRegisterAccount,
@@ -54,6 +55,7 @@ interface AuthContextType {
   switchRole: (role: UserRole) => void;
   approveUser: (userId: string, role: UserRole) => Promise<{ success: boolean; message?: string }>;
   rejectUser: (userId: string, reason: string) => Promise<{ success: boolean; message?: string }>;
+  assignUserRole: (userId: string, newRole: UserRole) => Promise<{ success: boolean; message?: string }>;
   toggleUserActive: (userId: string, nextActive: boolean) => Promise<{ success: boolean; message?: string }>;
   setDelegateStatus: (userId: string, isDelegate: boolean) => Promise<{ success: boolean; message?: string }>;
   deleteUser: (userId: string) => Promise<{ success: boolean; message?: string }>;
@@ -120,10 +122,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Subscribe to local dataService user changes
   useEffect(() => {
     const unsub = dataService.subscribe('k7_users', () => {
-      setUsers(dataService.getUsers());
+      const latestUsers = dataService.getUsers();
+      setUsers(latestUsers);
+      if (!isLiveFirebase && currentUserId && !latestUsers.some(u => u.id === currentUserId)) {
+        clearPersistedSession();
+        setIsAuthenticated(false);
+        setCurrentUserId(null);
+      }
     });
     return () => unsub();
-  }, []);
+  }, [currentUserId]);
 
   // Subscribe to Firebase Auth state and real-time Firestore user profile
   useEffect(() => {
@@ -131,6 +139,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     let unsubUserDoc: (() => void) | null = null;
     let unsubAllUsers: (() => void) | null = null;
+    let hadProfileForUid: string | null = null;
+    let lastClaimsKey: string | null = null;
 
     const unsubAuth = onAuthStateChanged(auth, fbUser => {
       if (unsubUserDoc) {
@@ -141,6 +151,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         unsubAllUsers();
         unsubAllUsers = null;
       }
+      hadProfileForUid = null;
+      lastClaimsKey = null;
 
       if (!fbUser) {
         setFirebaseProfile(null);
@@ -157,10 +169,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       unsubUserDoc = subscribeToFirestoreUser(fbUser.uid, profile => {
         if (profile) {
+          hadProfileForUid = fbUser.uid;
           const synced = sanitizeUserProfile({
             ...profile,
             emailVerified: fbUser.emailVerified || profile.emailVerified
           });
+          const claimsKey = `${synced.role}|${synced.status}|${synced.isMainAdmin}|${synced.isDelegate}`;
+          if (lastClaimsKey && lastClaimsKey !== claimsKey) {
+            // Refresh Firebase ID token immediately so updated role/claims take effect without manual logout
+            fbUser.getIdToken(true).catch(() => {});
+          }
+          lastClaimsKey = claimsKey;
           setFirebaseProfile(synced);
           if (canApproveUsers(synced)) {
             if (!unsubAllUsers) {
@@ -168,9 +187,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 dataService.syncUsersFromFirestore(all);
               });
             }
+          } else if (unsubAllUsers) {
+            unsubAllUsers();
+            unsubAllUsers = null;
           }
         } else {
           setFirebaseProfile(null);
+          if (hadProfileForUid === fbUser.uid) {
+            // Profile was deleted while session was active — revoke access immediately
+            hadProfileForUid = null;
+            clearPersistedSession();
+            setIsAuthenticated(false);
+            setCurrentUserId(null);
+            firebaseSignOut().catch(() => {});
+          }
         }
         setIsLoading(false);
       });
@@ -463,6 +493,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { success: res.success, message: res.message };
   };
 
+  const assignUserRole = async (userId: string, newRole: UserRole): Promise<{ success: boolean; message?: string }> => {
+    if (isLiveFirebase) {
+      return firebaseAssignUserRole(userId, newRole, currentUser);
+    }
+    const res = dataService.assignUserRole(userId, newRole, currentUser);
+    return { success: res.success, message: res.message };
+  };
+
   const toggleUserActive = async (userId: string, nextActive: boolean): Promise<{ success: boolean; message?: string }> => {
     if (isLiveFirebase) {
       return firebaseSuspendOrReactivateUser(userId, !nextActive, currentUser);
@@ -532,6 +570,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     switchRole,
     approveUser,
     rejectUser,
+    assignUserRole,
     toggleUserActive,
     setDelegateStatus,
     deleteUser,

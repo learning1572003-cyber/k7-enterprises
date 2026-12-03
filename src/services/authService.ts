@@ -1096,6 +1096,58 @@ export async function firebaseSetDelegateStatus(
   }
 }
 
+export async function firebaseAssignUserRole(
+  targetUserId: string,
+  newRole: UserRole,
+  actor: UserProfile
+): Promise<{ success: boolean; message?: string }> {
+  if (!canApproveUsers(actor)) {
+    return { success: false, message: 'Only the Main Administrator or an authorized delegate can change roles.' };
+  }
+  if (targetUserId === actor.id) {
+    return { success: false, message: 'Users cannot modify their own designated role.' };
+  }
+  if (newRole === 'admin' && !isMainAdminUser(actor)) {
+    return { success: false, message: 'Only the Main Administrator can assign the Administrator role.' };
+  }
+
+  const cfRes = await invokeAdminAccountAction('assignUserRole', { targetUserId, newRole });
+  if (cfRes.success || !isFunctionUnavailableError(cfRes.errorCode, cfRes.message) || !db) {
+    return cfRes;
+  }
+
+  try {
+    const targetRef = doc(db, 'users', targetUserId);
+    const snap = await getDoc(targetRef);
+    if (!snap.exists()) {
+      return { success: false, message: 'Target user profile not found.' };
+    }
+    const targetData = snap.data() as Partial<UserProfile>;
+    if (targetData.isMainAdmin) {
+      return { success: false, message: 'Cannot modify the Main Administrator designated role.' };
+    }
+
+    await updateDoc(targetRef, { role: newRole });
+
+    const targetName = String(targetData.name || targetData.email || targetUserId);
+    await writeGovernanceAuditAndNotification({
+      actor,
+      action: 'CHANGE_ROLE',
+      targetId: targetUserId,
+      targetName,
+      details: `Designated role changed from ${targetData.role || 'unknown'} to ${newRole}`,
+      notifType: 'AUTH_ROLE_CHANGED',
+      notifTitle: 'Role Assignment Updated',
+      notifMessage: `${targetName}'s designated role changed to ${newRole.toUpperCase()} by ${actor.name}.`,
+      severity: 'warning'
+    });
+
+    return { success: true, message: `Updated ${targetName}'s role to ${newRole}.` };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'Failed to update designated role in Firestore.' };
+  }
+}
+
 export async function firebaseDeleteUserAccount(
   targetUserId: string,
   actor: UserProfile

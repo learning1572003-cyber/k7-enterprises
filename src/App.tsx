@@ -54,6 +54,7 @@ const AppContent: React.FC = () => {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<string | undefined>(undefined);
   const wasAllowedRef = React.useRef(false);
+  const prevRoleRef = React.useRef<UserRole>(activeRole);
 
   // Guard access based on active role
   const isAllowedTab = (tab: string, role: UserRole): boolean => {
@@ -76,12 +77,15 @@ const AppContent: React.FC = () => {
   // Sync tab when transitioning into an allowed session or switching roles
   React.useEffect(() => {
     const isNowAllowed = isAuthenticated && accessState === 'ALLOWED';
-    if (isNowAllowed && !wasAllowedRef.current) {
+    const roleChanged = prevRoleRef.current !== activeRole;
+    if ((isNowAllowed && !wasAllowedRef.current) || roleChanged) {
       setActiveTab(getDefaultTab(activeRole));
+      setSelectedOrderId(undefined);
     } else if (!isAllowedTab(activeTab, activeRole)) {
       setActiveTab(getDefaultTab(activeRole));
     }
     wasAllowedRef.current = isNowAllowed;
+    prevRoleRef.current = activeRole;
   }, [isAuthenticated, accessState, activeRole, activeTab]);
 
   if (isLoading) {

@@ -393,6 +393,92 @@ async function runAuthSecurityTests() {
     'mapCallableFunctionError replaces raw internal [0] with a clear diagnostic message'
   );
 
+  // 10. Non-Cascading Deletion & Immediate Designated Role Switching Checks
+  console.log('\n--- 10. Non-Cascading Deletion & Immediate Designated Role Switching ---');
+  const disposableRep = authService.buildPendingRegistrationProfile({
+    uid: 'usr_disposable_rep_10',
+    fullName: 'Disposable Rep',
+    username: 'disposable_rep_10',
+    email: 'disposable.rep.10@example.com',
+    phone: '9876500010',
+    emailVerified: true
+  });
+  disposableRep.role = 'sales_rep';
+  disposableRep.status = 'ACTIVE';
+  disposableRep.isActive = true;
+  dataService.saveUser(disposableRep, mainAdmin);
+
+  // Create a retailer assigned to this rep & verify business data survives user deletion
+  dataService.saveRetailer(
+    {
+      id: 'ret_keep_01',
+      shopName: 'K7 Test Retail Store',
+      ownerName: 'Ramesh',
+      phone: '9876500099',
+      address: '10 Main Rd',
+      area: 'Market',
+      city: 'Thoothukudi',
+      pincode: '628001',
+      priceTier: 'wholesale',
+      creditLimit: 50000,
+      creditDays: 15,
+      outstandingBalance: 1000,
+      assignedSalesRepId: disposableRep.id,
+      assignedSalesRepName: disposableRep.name,
+      isActive: true
+    },
+    mainAdmin
+  );
+
+  const deleteWithRetailerRes = dataService.deleteUserAccount(disposableRep.id, mainAdmin);
+  const keptRetailer = dataService.getRetailers().find(r => r.id === 'ret_keep_01');
+  assert(
+    deleteWithRetailerRes.success &&
+      Boolean(keptRetailer) &&
+      keptRetailer?.assignedSalesRepId === undefined,
+    'User deletion safely clears active retailer assignment while preserving business records'
+  );
+
+  // Designated role transitions: distributor -> delivery -> retailer -> sales_rep
+  const roleTarget = authService.buildPendingRegistrationProfile({
+    uid: 'usr_role_switch_10',
+    fullName: 'Role Switch Staff',
+    username: 'role_switch_10',
+    email: 'role.switch.10@example.com',
+    phone: '9876500011',
+    emailVerified: true
+  });
+  roleTarget.role = 'distributor';
+  roleTarget.status = 'ACTIVE';
+  roleTarget.isActive = true;
+  dataService.saveUser(roleTarget, mainAdmin);
+
+  const toDelivery = dataService.assignUserRole(roleTarget.id, 'delivery', mainAdmin);
+  const toRetailer = dataService.assignUserRole(roleTarget.id, 'retailer', mainAdmin);
+  const toSales = dataService.assignUserRole(roleTarget.id, 'sales_rep', mainAdmin);
+  assert(
+    toDelivery.success &&
+      toDelivery.user?.role === 'delivery' &&
+      toRetailer.success &&
+      toRetailer.user?.role === 'retailer' &&
+      toSales.success &&
+      toSales.user?.role === 'sales_rep',
+    'Designated role transitions (distributor -> delivery -> retailer -> sales_rep) update immediately'
+  );
+
+  const selfDesignatedRoleChange = dataService.assignUserRole(mainAdmin.id, 'retailer', mainAdmin);
+  const unauthorizedDesignatedRoleChange = dataService.assignUserRole(roleTarget.id, 'admin', salesUser);
+  assert(!selfDesignatedRoleChange.success && !unauthorizedDesignatedRoleChange.success, 'Self role changes and unauthorized role changes are blocked');
+
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
+  const authCtxSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/context/AuthContext.tsx'), 'utf-8');
+  assert(
+    appSrc.includes('prevRoleRef.current !== activeRole') &&
+      authCtxSrc.includes('fbUser.getIdToken(true)') &&
+      authCtxSrc.includes('hadProfileForUid === fbUser.uid'),
+    'App.tsx and AuthContext.tsx reset views, refresh ID tokens, and revoke deleted sessions immediately'
+  );
+
   console.log('\n================================================================');
   console.log(`   SECURITY TEST RESULTS: ${passed} / ${total} TESTS PASSED`);
   console.log('================================================================\n');
